@@ -416,10 +416,17 @@ class PolicyPlayerAgent(Node):
     def hand_obs_callback(self, msg: Float32MultiArray, key: str):
         """Callback to record the current joint state for a hand observation key."""
         state = float32_multiarray_to_numpy(msg)
-        value = np.zeros(self.hand_qpos_dim)
-        value[:len(state)] = state
+        if state.ndim != 1 or len(state) != self.hand_qpos_dim or not np.isfinite(state).all():
+            with self.lock:
+                self.obs_values[key] = None
+                self.obs_stamps[key] = None
+            self.get_logger().warn(
+                f"{key} expected {self.hand_qpos_dim} finite hand joints, got shape {state.shape}",
+                throttle_duration_sec=2.0,
+            )
+            return
         with self.lock:
-            self.obs_values[key] = value
+            self.obs_values[key] = state.astype(np.float64, copy=True)
             self.obs_stamps[key] = self.get_clock().now().to_msg()
 
     def get_current_observations(self):
