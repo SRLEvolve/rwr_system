@@ -25,6 +25,8 @@ def launch_setup(context, *args, **kwargs):
             "inference_config_cube_sorting.yaml",
         )
 
+    preview = LaunchConfiguration("preview").perform(context) == "true"
+
     policy_node = Node(
         package='experiments',
         executable='model_inference_node.py',
@@ -34,7 +36,7 @@ def launch_setup(context, *args, **kwargs):
             "policy_ckpt_path": policy_ckpt_path,
             "inference_cfg_file": inference_cfg_file,
             "logfile_root": "inference_logs",
-            "preview": LaunchConfiguration("preview").perform(context) == "true",
+            "preview": preview,
             "allow_arm_init": LaunchConfiguration("allow_arm_init").perform(context) == "true",
             "arm_init_pose": ParameterValue(LaunchConfiguration("arm_init_pose"), value_type=str),
          }]
@@ -51,7 +53,9 @@ def launch_setup(context, *args, **kwargs):
             parameters=[{"config_file": oakd_config}],
         ))
 
-    if LaunchConfiguration("enable_hand_controller").perform(context) == "true":
+    enable_hand_arg = LaunchConfiguration("enable_hand_controller").perform(context)
+    start_hand_controller = (enable_hand_arg == "true") or (enable_hand_arg == "auto" and not preview)
+    if start_hand_controller:
         nodes.append(Node(
             package="hand_control",
             executable="hand_control_node.py",
@@ -92,16 +96,16 @@ def generate_launch_description():
 
     enable_hand_controller_arg = DeclareLaunchArgument(
         "enable_hand_controller",
-        default_value="true",
-        choices=["true", "false"],
-        description="Start the right ORCA v2 controller. The hand moves to neutral on startup.",
+        default_value="auto",
+        choices=["auto", "true", "false"],
+        description="Start the right ORCA v2 controller ('auto' enables it in live mode and disables it in preview mode). The hand moves to neutral on startup when enabled.",
     )
 
     preview_arg = DeclareLaunchArgument(
         "preview",
         default_value="false",
         choices=["true", "false"],
-        description="Keep policy outputs on /policy_inference only. The ORCA driver still initializes.",
+        description="Keep policy outputs on /policy_inference only and skip starting the ORCA driver unless enable_hand_controller:=true.",
     )
     allow_arm_init_arg = DeclareLaunchArgument(
         "allow_arm_init",

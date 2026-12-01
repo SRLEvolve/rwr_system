@@ -120,15 +120,19 @@ The hand follows the Rokoko glove through the retargeter, and the Franka arm fol
     Check the demonstrations with `experiments/scripts/plot_trajectories.py` and `experiments/scripts/visualize_videos.py`.
 6. **Train** a policy, e.g. with [srl_il](https://github.com/srl-ethz/srl_il).
 7. **Run the RWR26 cube sorting policy.** Bring up the Franka feedback and
-    controller separately. The launch starts the cameras and the ORCA v2 driver.
-    The ORCA v2 driver moves the hand to neutral on startup.
+    controller separately. In live mode, the launch starts the cameras and the
+    ORCA v2 driver (which moves the hand to neutral on startup).
     ```bash
     ros2 launch experiments run_policy_inference.launch.py policy_ckpt_path:=/path/to/best_model.pth
     ```
     Send `start` on `/model_inference_command` to begin policy execution. All
     policy outputs are published on `/policy_inference/actions_arm` and
     `/policy_inference/actions_hand`. Live mode relays them to the robot
-    controllers. Use `preview:=true` to keep only the policy outputs.
+    controllers. Use `preview:=true` to keep only the policy outputs; in
+    preview mode `enable_hand_controller` defaults to `auto` (disabled), so
+    either keep an existing hand-feedback publisher running or pass
+    `enable_hand_controller:=true` explicitly (which moves the hand to neutral
+    on startup).
 
     For optional Franka initialization, set `allow_arm_init:=true` and pass an
     operator-confirmed pose to `arm_init_pose:=` as a list of seven numbers
