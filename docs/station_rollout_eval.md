@@ -105,7 +105,35 @@ pixi run python -c "from huggingface_hub import whoami; w=whoami(); print(w['nam
 **6. Cameras:** both OAK-D cameras connected (`lsusb | grep -i 03e7`), and no other launch holding them
 (`pgrep -af "ros2 launch"` should be empty).
 
-**7. UI smoke test, no ROS or robot:**
+**7. t2wm world-model students** (`wm_student_*`: `t2wm.json` + `checkpoints/student.pth`; loaded by
+`experiments/t2wm_policy.py` instead of srl_il):
+- They need CUDA. DINOv2-L on the CPU is far too slow for 10 Hz, and every action would be discarded:
+  ```bash
+  pixi run python -c "import torch; print(torch.cuda.is_available())"
+  ```
+- The DINOv2 encoder weights (`timm/vit_large_patch14_reg4_dinov2.lvd142m`, about 1.2 GB) are downloaded on first
+  use. Fetch them ahead of time:
+  ```bash
+  pixi run python -c "import timm; timm.create_model('vit_large_patch14_reg4_dinov2.lvd142m', pretrained=True)"
+  ```
+- Load test on real weights, no ROS. Pick the run in the app first, so it is downloaded:
+  ```bash
+  pixi run python -c "
+  import sys, numpy as np, torch; sys.path.insert(0, 'src/rwr_system/experiments'); import t2wm_policy as t
+  p = t.T2wmPolicy('runs/wm_student_tch_v2/checkpoints/student.pth', colour='red')
+  o = {'side_view_images': torch.rand(1,3,224,224), 'wrist_view_images': torch.rand(1,3,224,224),
+       'qpos_arm': torch.tensor([[0.45,0,0.35,0.98,0,0.2,0]]), 'qpos_hand': torch.zeros(1,17)}
+  import time; p.predict_action(o); t0=time.time(); [p.predict_action(o) for _ in range(10)]
+  print('ms/step', (time.time()-t0)*100)"
+  ```
+  Under about 60 ms per step is fine; the node needs the whole tick under 200 ms.
+- Students trained only in the sim act in the sim frame. The node converts with the fitted offsets (arm about
+  -0.7/-7.0/-14.7 mm, finger-flex bias) and logs `frame=sim offset_xyz=...` at startup.
+  - `--launch-arg t2wm_frame:=real` turns the offsets off.
+- They take the cube colour as input. Set it in the app (setup field, `c` between rollouts) and make sure it matches
+  the cube on the table.
+
+**8. UI smoke test, no ROS or robot:**
 ```bash
 pixi run python -c "
 import sys; sys.path.insert(0, 'src/rwr_system/experiments'); import rollout_eval as r
@@ -130,13 +158,16 @@ ros2 run experiments rollout_eval.py --rollouts 10 --task "red cube, centre"
 ```
 
 How the app works:
-1. **Pick a policy.** Local and HF runs are listed; `a` shows every checkpoint.
-2. **Set up the session:** rollouts, auto-stop time, task, and **Preview** (on for the first run: computes and
+1. **Pick a policy.** Local and HF runs are listed (`wm_student_*` are t2wm students); `a` shows every checkpoint,
+   `s` changes the sort.
+2. **Set up the session:** rollouts, auto-stop time, **cube colour**, task, and **Preview** (on for the first run: computes and
    records actions without moving the robot). Live mode asks for confirmation that someone is at the e-stop.
 3. **Rollouts:** **Enter** starts one. **Space** or **Esc** stops it; it also stops itself after the auto-stop time.
 4. **Label it:** `0` fail, `1` grasped, `2` lifted, `3` placed. `n` adds a note first; `d` discards the rollout
    (recording deleted, not counted).
-5. **More or next:** `+` adds 5 more rollouts. `b` stops the launch and goes back to the list for the next policy;
+5. **Cube colour:** `c` cycles red → blue → yellow between rollouts. The colour is sent to the policy and stored
+   with each rollout.
+6. **More or next:** `+` adds 5 more rollouts. `b` stops the launch and goes back to the list for the next policy;
    this also uploads the session log. `ctrl+q` quits (and stops the launch).
 
 ## Where things end up (for checking and debugging)
@@ -152,7 +183,8 @@ How the app works:
 
 | Symptom | Look at / fix |
 |---|---|
-| Box stays "LOADING…" | Launch log: checkpoint or config load error, or `config.yaml` missing next to the checkpoint |
+| Box stays "LOADING…" | Launch log: checkpoint or config load error, or `config.yaml` missing next to the checkpoint. t2wm: the first start downloads the DINOv2 weights (internet needed) |
+| t2wm: "Policy output paused: … age" all the time | Inference too slow: no CUDA, or the GPU is busy (check 7) |
 | "LAUNCH EXITED" | Launch log. Cameras busy: another launch is still running (`pgrep -af "ros2 launch"`) |
 | Enter does nothing / "did not start" | Policy node refused: a pending recording (save or discard it) or a failed arm init. See the launch log |
 | Outcome dialog says "NOT recorded" | Disk under 15 GB, or the logger node failed: launch log and `df -h ~` |

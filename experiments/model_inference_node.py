@@ -107,6 +107,11 @@ class PolicyPlayerAgent(Node):
         self.declare_parameter("episode_dir", "")         # logger dataset folder; step logs move next to episodes
         self.declare_parameter("min_free_gb", 15.0)       # skip recording below this much free disk
         self.declare_parameter("task", "")
+        # t2wm world-model students (t2wm.json next to the checkpoint, see t2wm_policy.py): which cube colour to sort
+        # (changeable between runs with the command "colour:<red|blue|yellow>") and the frame (auto: from t2wm.json)
+        self.declare_parameter("cube_colour", "red")
+        self.declare_parameter("t2wm_frame", "auto")
+        self.cube_colour = str(self.get_parameter("cube_colour").value).lower()
 
         self.declare_parameter("inference_cfg_file", "")
         self.policy_ckpt_path = self.get_parameter("policy_ckpt_path").value
@@ -195,7 +200,18 @@ class PolicyPlayerAgent(Node):
 
         # --- Load policy ---
         print(f"About to load policy")
-        self.policy = get_policy_from_ckpt(self.policy_ckpt_path)
+        run_dir = os.path.dirname(os.path.dirname(os.path.abspath(self.policy_ckpt_path)))
+        if os.path.isfile(os.path.join(run_dir, "t2wm.json")):
+            import sys
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # t2wm_policy.py is installed next to us
+            from t2wm_policy import T2wmPolicy
+            arm_key = next(k for k in self.actions_cfg if self._is_arm_key(k))
+            hand_key = next(k for k in self.actions_cfg if not self._is_arm_key(k))
+            self.policy = T2wmPolicy(self.policy_ckpt_path, colour=self.cube_colour,
+                                     frame=self.get_parameter("t2wm_frame").value, log=self.get_logger().info,
+                                     arm_key=arm_key, hand_key=hand_key)
+        else:
+            self.policy = get_policy_from_ckpt(self.policy_ckpt_path)
         self.policy.reset_policy()
 
         # --- State variables ---
@@ -264,6 +280,18 @@ class PolicyPlayerAgent(Node):
             self.get_logger().info("Policy state reset.")
         elif command == "init_arm":
             self.start_arm_init()
+        elif command.startswith("colour"):
+            colour = command[len("colour"):].strip(" :=")
+            if self.running_policy:
+                self.get_logger().warn("Stop the policy before changing the cube colour.")
+            elif colour not in ("red", "blue", "yellow"):
+                self.get_logger().warn(f"Unknown colour {colour!r}: use red, blue or yellow.")
+            else:
+                self.cube_colour = colour
+                if hasattr(self.policy, "set_colour"):
+                    self.policy.set_colour(colour)
+                self.get_logger().info(f"Cube colour: {colour}")
+                self.publish_state()
         elif command == "quit":
             if self.pending is not None:
                 self.get_logger().warn("Quitting with an unsaved recording; you'll be asked to save or discard it next time.")
@@ -313,6 +341,8 @@ class PolicyPlayerAgent(Node):
         self.episode_meta = {
             "type": "policy_deployment",
             "task": self.task,
+            "cube_colour": self.cube_colour,
+            "policy_info": self.policy.describe() if hasattr(self.policy, "describe") else {"kind": "rwr_il"},
             "run": os.path.basename(run_dir),
             "checkpoint": os.path.basename(self.policy_ckpt_path),
             "policy_ckpt_path": os.path.abspath(self.policy_ckpt_path),
@@ -339,7 +369,8 @@ class PolicyPlayerAgent(Node):
             state, detail = "idle", "Ready"
         self.state_pub.publish(ROSString(data=json.dumps({
             "state": state, "detail": detail, "recording": bool(self.record_episodes),
-            "last_saved": self.last_episode})))
+            "last_saved": self.last_episode, "colour": self.cube_colour,
+            "policy_kind": "t2wm" if hasattr(self.policy, "describe") else "rwr_il"})))
 
     def decision_needed(self):
         """True (and tell the operator) while a stopped run waits for save/discard."""

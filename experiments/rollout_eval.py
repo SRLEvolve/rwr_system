@@ -19,6 +19,8 @@ Policies: every runs/<run>/checkpoints/*.pth on the laptop, plus every run in th
 RWR-EVOLVE/task2, same <run>/config.yaml + <run>/checkpoints/*.pth layout). An HF run is downloaded into runs/ when
 you pick it. Without internet or an HF login (`hf auth login`), only the local runs are listed; send those from your
 own laptop with `tools/station.sh policy <run>`.
+t2wm world-model students (t2wm.json + checkpoints/student.pth) run through t2wm_policy.py; they take the cube
+colour as input (setup field, `c` between rollouts).
 Policies are evaluated one at a time; going back to the list stops the launch (cameras and model are released).
 """
 import argparse
@@ -57,6 +59,7 @@ STAGES = [  # outcome ladder for cube sorting; the last one is a success
     ("3", "placed", "placed in the correct bin (success)"),
 ]
 SUCCESS = "placed"
+COLOURS = ("red", "blue", "yellow")
 SAVE_TIMEOUT_S = 30.0
 
 
@@ -82,7 +85,7 @@ class Policy:
     size_mb: float
     dataset: str = ""
     past: dict = field(default_factory=dict)   # outcome -> count, from eval_*.jsonl still on the laptop
-    kind: str = "rwr_il"                       # "t2wm": a world-model student (t2wm.json), not loadable here
+    kind: str = "rwr_il"                       # "t2wm": a world-model student (t2wm.json, see t2wm_policy.py)
     local: bool = True                         # checkpoint is on disk
     hf_files: list = field(default_factory=list)   # files to fetch from the HF repo (only when not local)
 
@@ -100,7 +103,7 @@ def hf_list(repo):
         if len(parts) == 3 and parts[1] == "checkpoints" and parts[2].endswith(".pth"):
             runs.setdefault(parts[0], {"ckpts": {}, "extra": []})["ckpts"][parts[2]] = s.size or 0
         elif len(parts) == 2 and (parts[1].startswith("config") and parts[1].endswith(".yaml")
-                                  or parts[1].startswith("CODE_VERSION")):
+                                  or parts[1].startswith("CODE_VERSION") or parts[1] == "t2wm.json"):
             runs.setdefault(parts[0], {"ckpts": {}, "extra": []})["extra"].append(s.rfilename)
     return {r: v for r, v in runs.items() if v["ckpts"]}
 
@@ -143,7 +146,8 @@ def find_policies(runs_root, deployments, hf_runs=None, all_ckpts=False, sort="n
         run_dir = ckpt.parent.parent
         p = Policy(
             run=run_dir.name, ckpt=ckpt,
-            has_config=(run_dir / "config.yaml").exists() or (ckpt.parent / "config.yaml").exists(),
+            has_config=(run_dir / "config.yaml").exists() or (ckpt.parent / "config.yaml").exists()
+            or (run_dir / "t2wm.json").exists(),
             trained_commit=read_stamp(run_dir / "CODE_VERSION").get("commit", "")[:7],
             mtime=ckpt.stat().st_mtime, size_mb=ckpt.stat().st_size / 1e6,
             dataset=dataset_name(run_dir.name, ckpt),
@@ -155,12 +159,16 @@ def find_policies(runs_root, deployments, hf_runs=None, all_ckpts=False, sort="n
     remote = []
     for run, v in sorted((hf_runs or {}).items()):
         for name, size in sorted(v["ckpts"].items()):
-            if (run, name) in have or not (all_ckpts or name == "best_model.pth"):
+            if (run, name) in have:
                 continue
             ckpt = Path(runs_root) / run / "checkpoints" / name
-            p = Policy(run=run, ckpt=ckpt, has_config=any(f.endswith("/config.yaml") for f in v["extra"]),
+            t2wm = any(f.endswith("/t2wm.json") for f in v["extra"])
+            if not (all_ckpts or name == "best_model.pth" or t2wm):
+                continue
+            p = Policy(run=run, ckpt=ckpt, has_config=t2wm or any(f.endswith("/config.yaml") for f in v["extra"]),
                        trained_commit="", mtime=0.0, size_mb=size / 1e6, dataset=dataset_name(run, ckpt),
-                       local=False, hf_files=[*v["extra"], f"{run}/checkpoints/{name}"])
+                       kind="t2wm" if t2wm else "rwr_il", local=False,
+                       hf_files=[*v["extra"], f"{run}/checkpoints/{name}"])
             p.past = past_outcomes(Path(deployments) / p.dataset)
             remote.append(p)
     out += remote
@@ -245,7 +253,8 @@ class MockBridge:
     def state(self):
         with self.lock:
             if self._state["state"] == "unknown" and time.monotonic() > self._ready_at:
-                self._state = {"state": "idle", "detail": "Ready", "recording": True, "last_saved": None}
+                self._state = {"state": "idle", "detail": "Ready", "recording": True, "last_saved": None,
+                               "colour": None}
             return dict(self._state)
 
     def send(self, command):
@@ -259,6 +268,8 @@ class MockBridge:
                 s.update(state="idle", detail="Ready", last_saved=datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
             elif command == "discard" and s["state"] in ("pending", "running"):
                 s.update(state="idle", detail="Ready")
+            elif command.startswith("colour:") and s["state"] != "running":
+                s["colour"] = command.split(":", 1)[1]
 
     def add_note(self, text, done):
         done(True, "mock note saved")
@@ -331,6 +342,7 @@ class Settings:
     operator: str
     hand_on_laptop: bool
     extra_args: list
+    colour: str = "red"
 
 
 class Session:
@@ -362,6 +374,7 @@ class Session:
         args = [f"policy_ckpt_path:={self.policy.ckpt}", f"dataset_name:={self.policy.dataset}",
                 f"preview:={'true' if s.preview else 'false'}", "enable_policy_runner:=false",
                 f"enable_hand_controller:={'auto' if s.hand_on_laptop else 'false'}"]
+        args.append(f"cube_colour:={s.colour}")
         if s.task:
             args.append(f"task:={s.task}")
         return args + list(s.extra_args)
@@ -457,6 +470,7 @@ class SetupScreen(ModalScreen):
                 yield Static("No config.yaml next to this checkpoint: the policy node will fail to load it.", id="warn")
             for label, wid, value in (("Rollouts", "rollouts", str(d.rollouts)),
                                       ("Auto-stop after s (0=off)", "maxdur", f"{d.max_duration_s:g}"),
+                                      ("Cube colour (red/blue/yellow)", "colour", d.colour),
                                       ("Task / conditions", "task", d.task),
                                       ("Operator", "operator", d.operator)):
                 with Horizontal(classes="row"):
@@ -504,10 +518,15 @@ class SetupScreen(ModalScreen):
         except (ValueError, AssertionError):
             self.notify("Rollouts must be > 0 and the auto-stop >= 0", severity="error")
             return
+        colour = self.query_one("#colour", Input).value.strip().lower()
+        if colour not in COLOURS:
+            self.notify("Cube colour must be red, blue or yellow", severity="error")
+            return
         s = Settings(rollouts=n, max_duration_s=maxdur, preview=self.query_one("#preview", Switch).value,
                      task=self.query_one("#task", Input).value.strip(),
                      operator=self.query_one("#operator", Input).value.strip(),
-                     hand_on_laptop=self.query_one("#hand", Switch).value, extra_args=self.d.extra_args)
+                     hand_on_laptop=self.query_one("#hand", Switch).value, extra_args=self.d.extra_args,
+                     colour=colour)
         if s.preview:
             self.dismiss(s)
         else:
@@ -642,7 +661,7 @@ class PolicyScreen(Screen):
             past = f"{n}: {p.past.get(SUCCESS, 0)} placed" if n else ""
             where = datetime.fromtimestamp(p.mtime).strftime("local %m-%d %H:%M") if p.local else Text("HF", "cyan")
             t.add_row(p.run, p.ckpt.name, f"{p.size_mb:.0f} MB", where, p.trained_commit or "",
-                      Text("t2wm: not supported", "red") if p.kind == "t2wm" else
+                      Text("t2wm", "magenta") if p.kind == "t2wm" else
                       "ok" if p.has_config else Text("missing", "red"), past, key=str(i))
         if self.policies:
             t.move_cursor(row=min(row, len(self.policies) - 1))
@@ -653,10 +672,6 @@ class PolicyScreen(Screen):
         if not self.policies:
             return
         policy = self.policies[t.cursor_row]
-        if policy.kind == "t2wm":
-            self.notify("This is a t2wm world-model student (t2wm.json). The policy node only loads rwr_il "
-                        "checkpoints (config.yaml + .pth).", severity="error", markup=False, timeout=12)
-            return
         if policy.local:
             self._setup(policy)
             return
@@ -682,6 +697,7 @@ class RunScreen(Screen):
     BINDINGS = [
         Binding("enter", "start", "start rollout", priority=True),
         Binding("space,escape", "stop", "STOP", priority=True),
+        Binding("c", "colour", "cube colour"),
         Binding("i", "init_arm", "init arm"),
         Binding("plus", "more", "+5 rollouts"),
         Binding("b", "back", "back to policies"),
@@ -794,7 +810,11 @@ class RunScreen(Screen):
         n, reached = s.summary()
         rates = "  ".join(f"{name} {reached[name]}/{n}" for _, name, _ in STAGES[1:]) if n else "-"
         rec_flag = "" if st.get("recording", True) else "  [b red](recording OFF)[/]"
+        node_colour = st.get("colour")
+        col = self.session.settings.colour
+        col_flag = f"  [b red](node: {escape(str(node_colour))})[/]" if node_colour and node_colour != col else ""
         self.query_one("#info", Static).update(
+            f"cube colour [b]{col}[/b]{col_flag}   (c = change)\n"
             f"rollout [b]{min(n_done + 1, target)}[/b] of {target}   (counted {n_done}, "
             f"discarded {len(s.records) - n_done})\nreached: {rates}{rec_flag}\n"
             f"node: {detail}\nlog: {s.path.name}")
@@ -832,6 +852,7 @@ class RunScreen(Screen):
             "policy_run": self.session.policy.run, "checkpoint": self.session.policy.ckpt.name,
             "dataset": self.session.policy.dataset, "preview": self.session.settings.preview,
             "task": self.session.settings.task, "operator": self.session.settings.operator,
+            "cube_colour": self.session.settings.colour, "policy_kind": self.session.policy.kind,
             "start_time": self.started_iso, "stop_time": now_iso(), "duration_s": round(duration, 2),
             "stop_reason": reason,
         }
@@ -873,6 +894,15 @@ class RunScreen(Screen):
             self.notify(f"Done: {reached[SUCCESS]}/{n} placed. + for more rollouts, b for the next policy.",
                         timeout=15, markup=False)
 
+    def action_colour(self):
+        if self.started_at is not None or self.labeling or self.awaiting_save is not None:
+            self.notify("Change the colour between rollouts.", severity="warning")
+            return
+        s = self.session.settings
+        s.colour = COLOURS[(COLOURS.index(s.colour) + 1) % len(COLOURS)]
+        self.bridge.send(f"colour:{s.colour}")
+        self.notify(f"Cube colour: {s.colour}")
+
     def action_init_arm(self):
         if self.started_at is None and not self.labeling:
             self.bridge.send("init_arm")
@@ -906,7 +936,7 @@ class RolloutEvalApp(App):
         self.logs = ws / "logs" / "rollout_eval"
         self.defaults = Settings(rollouts=opts.rollouts, max_duration_s=opts.max_duration, preview=opts.preview,
                                  task=opts.task, operator=opts.operator, hand_on_laptop=opts.hand == "laptop",
-                                 extra_args=opts.launch_arg)
+                                 extra_args=opts.launch_arg, colour=opts.colour)
         self.bridge = MockBridge() if opts.mock else RosBridge()
         self.hf_lister, self.hf_downloader, self.hf_uploader = hf_list, hf_download, hf_upload_eval   # tests swap these
         self.launch = None
@@ -976,6 +1006,7 @@ def parse_args(argv=None):
     ap.add_argument("--rollouts", type=int, default=10, help="rollouts per policy (default 10)")
     ap.add_argument("--max-duration", type=float, default=90.0, help="auto-stop a rollout after N s (0 = off)")
     ap.add_argument("--preview", action="store_true", help="default to preview mode (arm does not move)")
+    ap.add_argument("--colour", choices=COLOURS, default="red", help="default cube colour (c changes it)")
     ap.add_argument("--task", default="", help="task / conditions stored with every episode")
     ap.add_argument("--operator", default=os.environ.get("USER", ""), help="who ran the evaluation")
     ap.add_argument("--hand", choices=["mac", "laptop"], default="mac",
