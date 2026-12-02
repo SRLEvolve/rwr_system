@@ -6,7 +6,8 @@ from launch_ros.parameter_descriptions import ParameterValue
 import os
 from ament_index_python.packages import get_package_share_directory
 
-# Teleoperate the ORCA v2 hand (and the Franka arm) with the Rokoko glove, without recording.
+# Teleoperate the ORCA v2 hand (and the Franka arm) with the Rokoko glove, without recording
+# (the s key does nothing here). Shows the live OAK-D feeds unless show_cameras:=false.
 # Use it to test the teleop before recording demonstrations with record_demonstration.launch.py.
 #
 # ros2 launch experiments teleop_rokoko.launch.py
@@ -81,6 +82,24 @@ def launch_setup(context, *args, **kwargs):
     enable_hand_controller = LaunchConfiguration("enable_hand_controller").perform(context).lower() == "true"
     enable_keyboard_runner = LaunchConfiguration("enable_keyboard_runner").perform(context).lower() == "true"
 
+    oakd_config = LaunchConfiguration("oakd_config").perform(context)
+    show_cameras = LaunchConfiguration("show_cameras").perform(context).lower() == "true"
+    camera_nodes = []
+    if oakd_config:
+        camera_nodes.append(Node(
+            package="ingress",
+            executable="oakd_node.py",
+            name="oakd_node",
+            output="log",
+            parameters=[{"config_file": oakd_config}],
+        ))
+    camera_viewer = Node(
+        package="experiments",
+        executable="camera_viewer.py",
+        name="camera_viewer",
+        output="log",
+    )
+
     rokoko_ingress = Node(
                 package="ingress",
                 executable="rokoko_node.py",
@@ -126,7 +145,9 @@ def launch_setup(context, *args, **kwargs):
 
 
     return (
-        [rokoko_ingress]
+        camera_nodes
+        + ([camera_viewer] if show_cameras else [])
+        + [rokoko_ingress]
         + ([keyboard_ctrl] if enable_keyboard_runner and TELEOP_ARM else [])
         + (spawn_hand_nodes("right", enable_hand_controller) if RIGHT_SIDE else [])
         + (spawn_hand_nodes("left", enable_hand_controller) if LEFT_SIDE else [])
@@ -147,6 +168,15 @@ def generate_launch_description():
         DeclareLaunchArgument(
             "enable_keyboard_runner", default_value="true",
             description="false to run without the keyboard_runner terminal.",
+        ),
+        DeclareLaunchArgument(
+            "oakd_config",
+            default_value=os.path.join(get_package_share_directory("experiments"), "cfgs", "cams", "cube_sorting_task.yaml"),
+            description="OAK-D camera config; empty to not start the cameras (e.g. when they run elsewhere).",
+        ),
+        DeclareLaunchArgument(
+            "show_cameras", default_value="true",
+            description="Show the live camera feeds in a window (camera_viewer.py).",
         ),
         DeclareLaunchArgument(
             "coil_yaw_deg", default_value="180.0",

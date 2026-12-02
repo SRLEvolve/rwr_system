@@ -168,6 +168,13 @@ def launch_setup(context, *args, **kwargs):
             output='screen'
         )
 
+    camera_viewer = Node(
+        package="experiments",
+        executable="camera_viewer.py",
+        name="camera_viewer",
+        output="log",
+    )
+
     hand_nodes = spawn_hand_nodes("right") if RIGHT_SIDE else []
     if not enable_hand_controller:
         hand_nodes = hand_nodes[1:]
@@ -186,7 +193,8 @@ def launch_setup(context, *args, **kwargs):
                 (["--delete-after-upload"] if LaunchConfiguration("hf_delete_after_upload").perform(context).lower() == "true" else []),
             output="screen",
         ))
-    return camera_nodes + hand_nodes + [rokoko_node, logger_node, arm_teleop_node] + upload_workers + (
+    show_cameras = LaunchConfiguration("show_cameras").perform(context).lower() == "true"
+    return camera_nodes + ([camera_viewer] if show_cameras else []) + hand_nodes + [rokoko_node, logger_node, arm_teleop_node] + upload_workers + (
         [keyboard_ctrl] if enable_keyboard_runner else []
     )
 
@@ -202,6 +210,7 @@ def generate_launch_description():
         "prompt_dataset": "true",
         "enable_hand_controller": "true",
         "enable_keyboard_runner": "true",
+        "show_cameras": "true",  # live camera window (camera_viewer.py)
         "simple_recording": "true",
         "hf_upload": "true",
         "hf_repo": "RWR-EVOLVE/rollout-videos",

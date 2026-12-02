@@ -326,6 +326,8 @@ class RunnerNode(Node):
             self.restart_arm()
         elif key.lower() == 's':
             if not DEMO_LOGGER:
+                print("Recording is not available here: this launch has no logger (teleop_rokoko.launch.py is "
+                      "teleop only). Record with: ros2 launch experiments record_demonstration.launch.py", flush=True)
                 return
             if self.recording or self.pending_save:
                 self.save_simple_episode()
@@ -335,6 +337,7 @@ class RunnerNode(Node):
                 self.recording = True
         elif key.lower() == 'd':
             if not DEMO_LOGGER:
+                print("Nothing to discard: this launch does not record.", flush=True)
                 return
             if self.recording or self.pending_save:
                 if self.checked_call(self.discard_recording_client, Trigger.Request()):
@@ -357,7 +360,7 @@ class RunnerNode(Node):
         state = 'RUNNING' if self.recording else ('UNSAVED' if self.pending_save else 'STOPPED')
         teleop = 'RUNNING' if self.teleop_running else 'PAUSED'
         if not DEMO_LOGGER:
-            print(f"Teleop {teleop} | h: go home | H: save home | r: restart arm | Enter: pause/resume", flush=True)
+            print(f"Teleop {teleop} (no recording in this launch) | h: go home | H: save home | r: restart arm | Enter: pause/resume", flush=True)
             return
         print(f"Teleop {teleop} | Recording {state} | s: start/save | d: discard current/delete last saved | n: add note | h: go home | H: save home | r: restart arm | Enter: pause/resume", flush=True)
         if getattr(self, 'upload_monitor', None) is not None:
