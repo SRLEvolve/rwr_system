@@ -150,7 +150,13 @@ Robot bring-up is done by the operator; for reference, see the Task 2 README §3
 - `~/rwr_humble_ws/restart_arm.sh` → `ARM UNDER CONTROL`.
 - Hand powered.
 
-Give them these commands, adding `--hand laptop` if check 5 says so:
+The short way is `~/rwr_humble_ws/rollout.sh` (a symlink to `experiments/scripts/rollout.sh`; create it with
+`ln -sfn src/rwr_system/experiments/scripts/rollout.sh ~/rwr_humble_ws/rollout.sh` if missing). It picks `--hand`
+from the USB, checks cameras, stray launches, disk and FCI, and passes any extra options to the app
+(`./rollout.sh --mock`, `./rollout.sh --rollouts 20 --task "blue cube, left"`). The app shows a Franka line and
+refuses live rollouts unless the arm is under control.
+
+Or give them these commands, adding `--hand laptop` if check 5 says so:
 ```bash
 cd ~/rwr_humble_ws && pixi shell
 ros2 run experiments rollout_eval.py --mock                                  # optional: try the UI

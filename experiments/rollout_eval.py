@@ -61,6 +61,19 @@ STAGES = [  # outcome ladder for cube sorting; the last one is a success
 SUCCESS = "placed"
 COLOURS = ("red", "blue", "yellow")
 SAVE_TIMEOUT_S = 30.0
+# Franka check: the same signal restart_arm.sh uses for "ARM UNDER CONTROL" (robot_mode == MOVE), read from the
+# NUC's state broadcaster (~30 Hz). Live rollouts and arm init are refused unless the arm is under control.
+FRANKA_STATE_TOPIC = "/paco/franka_robot_state_broadcaster/robot_state"
+FRANKA_STATE_TIMEOUT_S = 1.0
+FRANKA_MODE_MOVE = 2
+FRANKA_MODES = {
+    0: "other: check Desk, then restart_arm.sh",
+    1: "idle: controller not running, run restart_arm.sh",
+    3: "guiding (hand-guiding buttons pressed)",
+    4: "Reflex: guide the arm to a free pose (wrist buttons), then restart_arm.sh",
+    5: "user stop pressed: release it, then restart_arm.sh",
+    6: "automatic error recovery in progress",
+}
 
 
 def now_iso():
@@ -199,6 +212,12 @@ class RosBridge:
         self.pub = self.node.create_publisher(String, "/model_inference_command", 10)
         self.node.create_subscription(String, "/policy_inference/state", self._on_state, latched)
         self.note_client = self.node.create_client(SetParametersAtomically, "/demo_logger/add_note")
+        self._franka, self._franka_error = None, None    # (monotonic receive time, robot_mode, [active errors])
+        try:
+            from franka_msgs.msg import FrankaState
+            self.node.create_subscription(FrankaState, FRANKA_STATE_TOPIC, self._on_franka, 10)
+        except ImportError:
+            self._franka_error = "franka_msgs not installed: cannot check the arm"
         threading.Thread(target=rclpy.spin, args=(self.node,), daemon=True).start()
 
     def reset(self):
@@ -217,6 +236,30 @@ class RosBridge:
     def state(self):
         with self.lock:
             return dict(self._state)
+
+    def _on_franka(self, msg):
+        errors = [name for name in type(msg.current_errors).get_fields_and_field_types()
+                  if getattr(msg.current_errors, name) is True]
+        with self.lock:
+            self._franka = (time.monotonic(), int(msg.robot_mode), errors)
+
+    def franka(self):
+        """(ok, text): ok when the arm is under control (MOVE mode, no active errors, state is recent)."""
+        if self._franka_error:
+            return False, self._franka_error
+        with self.lock:
+            f = self._franka
+        if f is None:
+            return False, "no arm state yet: controller not running? (restart_arm.sh)"
+        stamp, mode, errors = f
+        age = time.monotonic() - stamp
+        if age > FRANKA_STATE_TIMEOUT_S:
+            return False, f"no arm state for {age:.0f} s: controller stopped? (restart_arm.sh)"
+        if errors:
+            return False, "arm errors: " + ", ".join(errors[:3]) + (" …" if len(errors) > 3 else "")
+        if mode != FRANKA_MODE_MOVE:
+            return False, "arm " + FRANKA_MODES.get(mode, f"mode {mode}")
+        return True, "under control"
 
     def send(self, command):
         self.pub.publish(self._String(data=command))
@@ -270,6 +313,9 @@ class MockBridge:
                 s.update(state="idle", detail="Ready")
             elif command.startswith("colour:") and s["state"] != "running":
                 s["colour"] = command.split(":", 1)[1]
+
+    def franka(self):
+        return True, "under control (mock)"
 
     def add_note(self, text, done):
         done(True, "mock note saved")
@@ -537,6 +583,11 @@ class SetupScreen(ModalScreen):
         if s.preview:
             self.dismiss(s)
         else:
+            ok, why = self.app.bridge.franka()
+            if not ok:
+                self.notify(f"Franka check failed, live run refused: {why}", severity="error", markup=False,
+                            timeout=10)
+                return
             def confirmed(ok):
                 if ok:
                     self.dismiss(s)
@@ -764,6 +815,10 @@ class RunScreen(Screen):
             elif maxdur and elapsed >= maxdur:
                 self.bridge.send("stop")
                 self._stopped(f"auto-stop after {maxdur:g} s")
+            elif not self.session.settings.preview and not (franka := self.bridge.franka())[0]:
+                self.bridge.send("stop")
+                self._stopped(f"franka: {franka[1]}")
+                self.notify(f"Rollout stopped, {franka[1]}", severity="error", markup=False, timeout=15)
 
         if self.awaiting_save is not None:
             rec, before, deadline = self.awaiting_save
@@ -820,7 +875,10 @@ class RunScreen(Screen):
         node_colour = st.get("colour")
         col = self.session.settings.colour
         col_flag = f"  [b red](node: {escape(str(node_colour))})[/]" if node_colour and node_colour != col else ""
+        f_ok, f_text = self.bridge.franka()
+        franka_line = f"franka: [green]{escape(f_text)}[/]" if f_ok else f"franka: [b red]{escape(f_text)}[/]"
         self.query_one("#info", Static).update(
+            f"{franka_line}\n"
             f"cube colour [b]{col}[/b]{col_flag}   (c = change)\n"
             f"rollout [b]{min(n_done + 1, target)}[/b] of {target}   (counted {n_done}, "
             f"discarded {len(s.records) - n_done})\nreached: {rates}{rec_flag}\n"
@@ -837,6 +895,12 @@ class RunScreen(Screen):
         if len(self.session.counted) >= self.session.settings.rollouts:
             self.notify("All rollouts done: + for more, b for the next policy.", markup=False)
             return
+        f_ok, f_text = self.bridge.franka()
+        if not f_ok and not self.session.settings.preview:
+            self.notify(f"Franka check failed, not starting: {f_text}", severity="error", markup=False, timeout=10)
+            return
+        if not f_ok:
+            self.notify(f"Franka: {f_text} (preview continues)", severity="warning", markup=False)
         self.bridge.send("start")
         self.started_at = time.monotonic()
         self.seen_running = False
@@ -912,6 +976,10 @@ class RunScreen(Screen):
 
     def action_init_arm(self):
         if self.started_at is None and not self.labeling:
+            f_ok, f_text = self.bridge.franka()
+            if not f_ok:
+                self.notify(f"Franka check failed, init_arm not sent: {f_text}", severity="error", markup=False)
+                return
             self.bridge.send("init_arm")
             self.notify("init_arm sent (needs a launch with allow_arm_init:=true arm_init_pose:=...)")
 
