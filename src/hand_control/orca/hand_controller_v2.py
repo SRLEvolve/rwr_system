@@ -22,10 +22,18 @@ class OrcaHandV2:
             if config.joint_inversion_dict.get(joint, False):
                 self._joint_signs[joint_index[joint]] = -1.0
 
-    def init_joints(self, calibrate: bool = False, initialize: bool = True, compliant_test_mode: bool = False):
+    def _connect(self):
         ok, message = self._hand.connect(interactive=False)
         if not ok:
             raise RuntimeError(f"Could not connect to the ORCA hand: {message}")
+
+    def connect_for_feedback(self):
+        if not self._hand.calibrated or not self._hand.is_calibrated():
+            raise RuntimeError("ORCA joint feedback requires an existing complete calibration")
+        self._connect()
+
+    def init_joints(self, calibrate: bool = False, initialize: bool = True, compliant_test_mode: bool = False):
+        self._connect()
         # Calibrates automatically when no calibration exists; moves to the config's neutral pose.
         self._hand.init_joints(force_calibrate=calibrate, move_to_neutral=initialize)
         if compliant_test_mode:

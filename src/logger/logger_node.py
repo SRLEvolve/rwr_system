@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 import rosbag2_py
 from std_msgs.msg import Float32MultiArray, String
@@ -345,11 +346,15 @@ def main(args=None):
     # Initialize ROS and create DemoLogger instance
     rclpy.init(args=args)
     demo_logger = DemoLogger()
-    
-    rclpy.spin(demo_logger)
-
-    demo_logger.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(demo_logger)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if demo_logger.writer is not None:
+            demo_logger.stop_recording()
+        demo_logger.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

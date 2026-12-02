@@ -105,6 +105,8 @@ class PolicyPlayerAgent(Node):
         # gets uint8 pixels / 255, so value = stored / 255 exactly, 8x smaller) or "none"
         self.declare_parameter("log_images", "float")
         self.declare_parameter("episode_dir", "")         # logger dataset folder; step logs move next to episodes
+        # Arm feedback is stamped on the arm PC; its clock may run ahead of this laptop's (measured ~27 ms).
+        self.declare_parameter("max_clock_skew", 0.1)    # seconds of negative observation age tolerated
         self.declare_parameter("min_free_gb", 15.0)       # skip recording below this much free disk
         self.declare_parameter("task", "")
         # t2wm world-model students (t2wm.json next to the checkpoint, see t2wm_policy.py): which cube colour to sort
@@ -141,6 +143,7 @@ class PolicyPlayerAgent(Node):
 
         self.control_freq_hz = 10
         self.max_observation_age = 2.0 / self.control_freq_hz
+        self.max_clock_skew = float(self.get_parameter("max_clock_skew").value)
 
         # --- Load the inference config (cameras / observation / action mapping) ---
         self.inference_cfg_file = self.get_parameter("inference_cfg_file").value
@@ -763,7 +766,9 @@ class PolicyPlayerAgent(Node):
                 problems.append(f"{key} missing")
                 continue
             age = (now - rclpy.time.Time.from_msg(stamp)).nanoseconds / 1e9
-            if not 0.0 <= age <= self.max_observation_age:
+            if age < -self.max_clock_skew:
+                problems.append(f"{key} stamped {-age:.3f} s in the future (clock skew > {self.max_clock_skew} s)")
+            elif age > self.max_observation_age:
                 problems.append(f"{key} age {age:.3f} s")
         return problems
 

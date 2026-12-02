@@ -76,7 +76,7 @@ def launch_setup(context, *args, **kwargs):
         ))
 
     enable_hand_arg = LaunchConfiguration("enable_hand_controller").perform(context)
-    start_hand_controller = (enable_hand_arg == "true") or (enable_hand_arg == "auto" and not preview)
+    start_hand_controller = enable_hand_arg in ("true", "feedback") or (enable_hand_arg == "auto" and not preview)
     if start_hand_controller:
         nodes.append(Node(
             package="hand_control",
@@ -89,6 +89,7 @@ def launch_setup(context, *args, **kwargs):
                 "hand_controller/hand_chirality": "right",
                 "hand_controller/hand_cfg_name": "orcahand_v2",
                 "hand_controller/calibrate": False,
+                "hand_controller/feedback_only": enable_hand_arg == "feedback",
             }],
         ))
 
@@ -168,15 +169,17 @@ def generate_launch_description():
     enable_hand_controller_arg = DeclareLaunchArgument(
         "enable_hand_controller",
         default_value="auto",
-        choices=["auto", "true", "false"],
-        description="Start the right ORCA v2 controller ('auto' enables it in live mode and disables it in preview mode). The hand moves to neutral on startup when enabled.",
+        choices=["auto", "true", "false", "feedback"],
+        description="Start the right ORCA v2 controller. 'auto' starts it in live mode. "
+                    "'feedback' publishes calibrated joint state without initializing the motors or accepting commands. "
+                    "Full control moves the hand to neutral on startup.",
     )
 
     preview_arg = DeclareLaunchArgument(
         "preview",
         default_value="false",
         choices=["true", "false"],
-        description="Keep policy outputs on /policy_inference only and skip starting the ORCA driver unless enable_hand_controller:=true.",
+        description="Keep policy outputs on /policy_inference only. Use enable_hand_controller:=feedback for local ORCA joint state.",
     )
     allow_arm_init_arg = DeclareLaunchArgument(
         "allow_arm_init",

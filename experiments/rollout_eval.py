@@ -285,7 +285,7 @@ class Launch:
     def __init__(self, args, logfile, mock=False):
         self.lines = deque(maxlen=2000)
         self.new_lines = deque()
-        self.cmd = ["ros2", "launch", "experiments", "run_policy_inference.launch.py", *args]
+        self.cmd = ["ros2", "launch", "--noninteractive", "experiments", "run_policy_inference.launch.py", *args]
         self.logfile = Path(logfile)
         self.mock = mock
         self.proc = None
@@ -308,27 +308,31 @@ class Launch:
         self._log.write(line + "\n")
 
     def _read(self):
-        for line in self.proc.stdout:
-            self._emit(line.rstrip("\n"))
-        self._emit(f"[launch exited with code {self.proc.wait()}]")
+        with self._log, self.proc.stdout:
+            for line in self.proc.stdout:
+                self._emit(line.rstrip("\n"))
+            self._emit(f"[launch exited with code {self.proc.wait()}]")
 
     @property
     def alive(self):
         return self.mock or (self.proc is not None and self.proc.poll() is None)
 
     def stop(self, timeout=20.0):
-        """Ctrl+C the whole launch (it stops its nodes), escalate if it hangs."""
+        """Let ROS shut down its nodes, then signal the process group if it hangs."""
         if self.proc is not None and self.proc.poll() is None:
             for sig, wait in ((signal.SIGINT, timeout), (signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
                 try:
-                    os.killpg(self.proc.pid, sig)
+                    if sig == signal.SIGINT:
+                        self.proc.send_signal(sig)
+                    else:
+                        os.killpg(self.proc.pid, sig)
                     self.proc.wait(wait)
                     break
                 except subprocess.TimeoutExpired:
                     continue
                 except ProcessLookupError:
                     break
-        if hasattr(self, "_log"):
+        if self.mock and hasattr(self, "_log"):
             self._log.close()
 
 
@@ -371,9 +375,12 @@ class Session:
 
     def launch_args(self):
         s = self.settings
+        hand_controller = "false"
+        if s.hand_on_laptop:
+            hand_controller = "feedback" if s.preview else "auto"
         args = [f"policy_ckpt_path:={self.policy.ckpt}", f"dataset_name:={self.policy.dataset}",
                 f"preview:={'true' if s.preview else 'false'}", "enable_policy_runner:=false",
-                f"enable_hand_controller:={'auto' if s.hand_on_laptop else 'false'}"]
+                f"enable_hand_controller:={hand_controller}"]
         args.append(f"cube_colour:={s.colour}")
         if s.task:
             args.append(f"task:={s.task}")
