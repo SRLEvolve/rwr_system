@@ -1,5 +1,10 @@
 # rwr_system: notes for coding agents
 
+## On the station laptop
+
+Setting up or running policy rollout evaluation (`experiments/rollout_eval.py`): follow
+`docs/station_rollout_eval.md`.
+
 ## GPUs on the Brev box (srl-nvidia): use gpuq
 
 Every GPU job on srl-nvidia goes through the shared queue **gpuq** (HyperQueue). Don't pick a GPU by hand or set
