@@ -14,9 +14,9 @@ from ament_index_python.packages import get_package_share_directory
 # record:=true (default): every start..stop of the policy is one episode, recorded by the demo logger with
 # cfgs/logger/deployment_right.yaml (both cameras, Franka pose/command/joint states, ORCA joints/commands/temps,
 # raw policy outputs) into <record_path>/<dataset_name>/<time>.h5, plus <time>.notes.json with the policy
-# metadata. Episodes stay on the laptop; move them to Brev from the Mac with `tools/station.sh to-brev` (Task2
-# repo). hf_upload:=true instead sends each finished episode to the private HF dataset hf_repo and deletes the
-# local copy once every file is confirmed there (off by default: the RWR-EVOLVE private HF storage is full).
+# metadata. hf_upload:=true (default) sends each finished episode to the HF dataset hf_repo (public, gated: downloads
+# need an approved access request) and deletes the local copy once every file is confirmed there. With
+# hf_upload:=false episodes stay on the laptop; move them to Brev with `tools/station.sh to-brev` (Task2 repo).
 # Don't run this together with record_demonstration.
 
 def launch_setup(context, *args, **kwargs):
@@ -197,10 +197,10 @@ def generate_launch_description():
                               description="Episode folder name. Empty: policy_<run>-<checkpoint>."),
         DeclareLaunchArgument("task", default_value="",
                               description="Task description stored with each episode."),
-        DeclareLaunchArgument("hf_upload", default_value="false", choices=["true", "false"],
+        DeclareLaunchArgument("hf_upload", default_value="true", choices=["true", "false"],
                               description="Upload recorded episodes to the Hugging Face dataset hf_repo."),
         DeclareLaunchArgument("hf_repo", default_value="RWR-EVOLVE/policy-deployments",
-                              description="Private HF dataset for deployment recordings."),
+                              description="Gated HF dataset for deployment recordings."),
         DeclareLaunchArgument("hf_delete_after_upload", default_value="true", choices=["true", "false"],
                               description="Delete each local episode once all its files are confirmed on HF."),
         DeclareLaunchArgument("enable_policy_runner", default_value="true", choices=["true", "false"],

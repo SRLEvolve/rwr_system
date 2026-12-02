@@ -188,7 +188,7 @@ The policy's own 10 Hz step log (exact model inputs: 224x224 images stored lossl
 arm/hand inputs, actions, debug tensors, per-step `stamp_ns` on the same clock as the recording) is saved as
 `<episode>.policy_steps.hdf5` and uploaded as `<episode>/policy_steps.hdf5`.
 
-Episodes go to the private dataset `RWR-EVOLVE/policy-deployments` (`hf_repo:=…`) under
+Episodes go to the gated dataset `RWR-EVOLVE/policy-deployments` (public, downloads need an approved access request) (`hf_repo:=…`) under
 `policy_<run>-<checkpoint>/<episode>/`. With `hf_delete_after_upload:=true` (default) the worker deletes the
 local HDF5, note and previews as soon as every file is listed on the Hub; uploads interrupted by stopping the
 launch resume at the next launch. Recording stops (the policy keeps running) when less than 15 GB is free.
