@@ -3,7 +3,7 @@
 policy_runner.py). Single keys, no Enter needed except to start/stop:
 
     Enter   start the policy / stop it
-    s       save the stopped run (uploads to Hugging Face, then deleted locally)
+    s       save the stopped run (kept on the laptop; move it to Brev with tools/station.sh to-brev)
     d       discard: the stopped (or running) run is deleted from disk at once;
             when idle: delete the last saved run of this session (local + Hugging Face, asks first)
     i       move the arm to the init pose (needs allow_arm_init:=true)
