@@ -82,6 +82,7 @@ class Policy:
     size_mb: float
     dataset: str = ""
     past: dict = field(default_factory=dict)   # outcome -> count, from eval_*.jsonl still on the laptop
+    kind: str = "rwr_il"                       # "t2wm": a world-model student (t2wm.json), not loadable here
     local: bool = True                         # checkpoint is on disk
     hf_files: list = field(default_factory=list)   # files to fetch from the HF repo (only when not local)
 
@@ -135,7 +136,7 @@ def past_outcomes(dataset_dir):
     return counts
 
 
-def find_policies(runs_root, deployments, hf_runs=None, all_ckpts=False):
+def find_policies(runs_root, deployments, hf_runs=None, all_ckpts=False, sort="name"):
     """Local checkpoints, plus HF ones that aren't on disk (best_model.pth only unless all_ckpts)."""
     out = []
     for ckpt in sorted(Path(runs_root).glob("*/checkpoints/*.pth")):
@@ -145,7 +146,8 @@ def find_policies(runs_root, deployments, hf_runs=None, all_ckpts=False):
             has_config=(run_dir / "config.yaml").exists() or (ckpt.parent / "config.yaml").exists(),
             trained_commit=read_stamp(run_dir / "CODE_VERSION").get("commit", "")[:7],
             mtime=ckpt.stat().st_mtime, size_mb=ckpt.stat().st_size / 1e6,
-            dataset=dataset_name(run_dir.name, ckpt))
+            dataset=dataset_name(run_dir.name, ckpt),
+            kind="t2wm" if (run_dir / "t2wm.json").exists() else "rwr_il")
         p.past = past_outcomes(Path(deployments) / p.dataset)
         out.append(p)
     out.sort(key=lambda p: (-p.mtime, p.name))
@@ -161,7 +163,10 @@ def find_policies(runs_root, deployments, hf_runs=None, all_ckpts=False):
                        local=False, hf_files=[*v["extra"], f"{run}/checkpoints/{name}"])
             p.past = past_outcomes(Path(deployments) / p.dataset)
             remote.append(p)
-    return out + remote
+    out += remote
+    if sort == "name":
+        out.sort(key=lambda p: (p.run.lower(), p.ckpt.name != "best_model.pth", p.ckpt.name, not p.local))
+    return out
 
 
 # ------------------------------------------------------------------------------------- the robot side (ROS / mock)
@@ -568,7 +573,8 @@ class OutcomeScreen(ModalScreen):
 
 class PolicyScreen(Screen):
     BINDINGS = [Binding("enter", "choose", "evaluate", priority=True), Binding("r", "refresh", "refresh"),
-                Binding("a", "toggle_all", "all HF checkpoints"), Binding("q", "app.quit", "quit")]
+                Binding("a", "toggle_all", "all HF checkpoints"), Binding("s", "toggle_sort", "sort"),
+                Binding("q", "app.quit", "quit")]
 
     def __init__(self):
         super().__init__()
@@ -576,6 +582,7 @@ class PolicyScreen(Screen):
         self.hf_runs = None          # None: not listed (yet)
         self.hf_status = "HF off" if self.app.opts.no_hf else "HF: listing…"
         self.all_ckpts = False
+        self.sort = self.app.opts.sort
 
     def compose(self):
         yield Header()
@@ -615,6 +622,11 @@ class PolicyScreen(Screen):
         self.hf_status = status
         self.render_table()
 
+    def action_toggle_sort(self):
+        self.sort = "newest" if self.sort == "name" else "name"
+        self.notify(f"Sorted by {self.sort}")
+        self.render_table()
+
     def action_toggle_all(self):
         self.all_ckpts = not self.all_ckpts
         self.render_table()
@@ -623,12 +635,14 @@ class PolicyScreen(Screen):
         t = self.query_one(DataTable)
         row = t.cursor_row
         t.clear()
-        self.policies = find_policies(self.app.runs_root, self.app.deployments, self.hf_runs, self.all_ckpts)
+        self.policies = find_policies(self.app.runs_root, self.app.deployments, self.hf_runs, self.all_ckpts,
+                                      self.sort)
         for i, p in enumerate(self.policies):
             n = sum(p.past.values())
             past = f"{n}: {p.past.get(SUCCESS, 0)} placed" if n else ""
             where = datetime.fromtimestamp(p.mtime).strftime("local %m-%d %H:%M") if p.local else Text("HF", "cyan")
             t.add_row(p.run, p.ckpt.name, f"{p.size_mb:.0f} MB", where, p.trained_commit or "",
+                      Text("t2wm: not supported", "red") if p.kind == "t2wm" else
                       "ok" if p.has_config else Text("missing", "red"), past, key=str(i))
         if self.policies:
             t.move_cursor(row=min(row, len(self.policies) - 1))
@@ -639,6 +653,10 @@ class PolicyScreen(Screen):
         if not self.policies:
             return
         policy = self.policies[t.cursor_row]
+        if policy.kind == "t2wm":
+            self.notify("This is a t2wm world-model student (t2wm.json). The policy node only loads rwr_il "
+                        "checkpoints (config.yaml + .pth).", severity="error", markup=False, timeout=12)
+            return
         if policy.local:
             self._setup(policy)
             return
@@ -964,6 +982,7 @@ def parse_args(argv=None):
                     help="where the ORCA hand controller runs (mac: enable_hand_controller:=false)")
     ap.add_argument("--launch-arg", action="append", default=[], metavar="KEY:=VALUE",
                     help="extra argument for run_policy_inference.launch.py (repeatable)")
+    ap.add_argument("--sort", choices=["name", "newest"], default="name", help="policy list order (s toggles)")
     ap.add_argument("--hf-repo", default="RWR-EVOLVE/task2", help="HF model repo with trained runs")
     ap.add_argument("--deploy-repo", default="RWR-EVOLVE/policy-deployments",
                     help="HF dataset for the session logs (same as the launch's hf_repo)")
