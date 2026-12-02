@@ -5,7 +5,7 @@
 #     ~/rwr_humble_ws/rollout.sh --rollouts 20 --task "blue cube, left"
 # Extra arguments are passed to rollout_eval.py (see --help). Checks before starting:
 #   - the ORCA hand on this laptop's USB -> --hand laptop, otherwise --hand mac
-#   - no other ros2 launch holding the cameras, both OAK-D cameras connected, disk space
+#   - no other ros2 launch holding the cameras, both OAK-D cameras connected, disk space (no robot connection)
 # Robot bring-up stays manual: Franka Desk (unlock, Activate FCI), then restart_arm.sh -> ARM UNDER CONTROL.
 # The app itself refuses live rollouts unless the arm is under control (Franka check).
 set -uo pipefail
@@ -39,8 +39,8 @@ if [ $MOCK = 0 ]; then
   CAMS=$(lsusb | grep -ci 03e7); [ "$CAMS" -ge 2 ] && ok "$CAMS OAK-D cameras" || warn "only $CAMS OAK-D camera(s) connected, need 2"
   FREE=$(df -BG --output=avail "$WS/data" 2>/dev/null | tail -1 | tr -dc 0-9)
   [ "${FREE:-0}" -ge 15 ] && ok "${FREE} GB free" || warn "only ${FREE:-?} GB free: recording stops below 15 GB"
-  timeout 3 bash -c "</dev/tcp/172.16.0.6/1337" 2>/dev/null && ok "FCI active" \
-    || warn "FCI not reachable: Franka Desk -> unlock joints, Activate FCI, then ./restart_arm.sh"
+  # No FCI port probe here: never open a connection to the robot (172.16.0.6:1337) while the NUC controller holds
+  # it. The app's Franka line shows whether the arm is under control.
 fi
 
 exec pixi run ros2 run experiments rollout_eval.py "${ARGS[@]}" "$@"
