@@ -262,6 +262,46 @@ def reconcile_uploads(api, repo, directory, cache, state):
     LOG.info('Checked Hugging Face upload receipts for %d local episodes', len(recorded))
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(16 << 20), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def upload_step_logs(api, repo, directory, state, state_path, settle_seconds, delete_after):
+    """Policy step logs (<episode>.policy_steps.hdf5, written by model_inference_node) go to
+    <dataset>/<episode>/policy_steps.hdf5; with delete_after the local file is removed once the Hub hash matches."""
+    failed = False
+    receipts = state.setdefault('step_logs_uploaded', {})
+    for path in sorted(directory.glob('*.policy_steps.hdf5')):
+        try:
+            if time.time() - path.stat().st_mtime < settle_seconds:
+                continue
+            remote = f"{directory.name}/{path.name.removesuffix('.policy_steps.hdf5')}/policy_steps.hdf5"
+            digest, size = file_sha256(path), path.stat().st_size
+            def on_hub():
+                infos = api.get_paths_info(repo_id=repo, paths=[remote], repo_type='dataset')
+                lfs = getattr(infos[0], 'lfs', None) if infos else None
+                return lfs is not None and lfs.sha256 == digest and getattr(infos[0], 'size', None) == size
+            if receipts.get(path.name) != digest or not on_hub():
+                api.upload_file(repo_id=repo, repo_type='dataset', path_or_fileobj=str(path),
+                                path_in_repo=remote, commit_message=f'Upload policy step log {remote}')
+                if not on_hub():
+                    raise RuntimeError('Hub copy of the step log does not match the local file')
+                receipts[path.name] = digest
+                write_json(state_path, state)
+                LOG.info('Uploaded policy step log: %s', remote)
+            if delete_after:
+                path.unlink()
+                LOG.info('Deleted local step log %s (verified on %s)', path.name, repo)
+        except Exception:
+            failed = True
+            LOG.exception('Step log %s pending; will retry', path.name)
+    return failed
+
+
 def delete_uploaded_episode(api, repo, directory, cache, source, state, state_path):
     """Remove a local episode only after the Hub lists every file it should have."""
     remote = f'{directory.name}/{source.stem}'
@@ -321,6 +361,8 @@ def run_worker(args, directory, cache):
                 LOG.exception('Could not check existing Hub uploads; will retry')
         failed = process_deletions(api, args.repo, directory, cache, state, state_path) or failed
         failed = upload_notes(api, args.repo, directory, state, state_path) or failed
+        failed = upload_step_logs(api, args.repo, directory, state, state_path, args.settle_seconds,
+                                  delete_after) or failed
         failed = process_deletions(api, args.repo, directory, cache, state, state_path) or failed
         for source in sorted(directory.glob('*.h5')):
             done = source.name in state['uploaded'] and source.name in state['raw_uploaded']

@@ -50,9 +50,10 @@ def launch_setup(context, *args, **kwargs):
         parameters=[{
             "policy_ckpt_path": policy_ckpt_path,
             "inference_cfg_file": inference_cfg_file,
-            # 10 Hz step log; while recording it goes next to the episodes, without the model input images
+            # 10 Hz step log; while recording: model input images as uint8 (lossless), moved next to its episode
             "logfile_root": os.path.join(episode_dir, "policy_steps") if record else "inference_logs",
-            "log_images": not record,
+            "log_images": "uint8" if record else "float",
+            "episode_dir": episode_dir if record else "",
             "record_episodes": record,
             "task": LaunchConfiguration("task").perform(context),
             "preview": preview,

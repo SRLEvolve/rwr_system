@@ -40,6 +40,7 @@ from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, HistoryPo
 import h5py
 import json
 import os
+import re
 import shutil
 import socket
 from datetime import datetime
@@ -100,7 +101,10 @@ class PolicyPlayerAgent(Node):
         # Deployment recording: drive the demo logger (logger_node.py) so every start..stop of the policy is
         # saved as one episode (all sensors, see cfgs/logger/deployment_right.yaml) and uploaded like the demos.
         self.declare_parameter("record_episodes", False)
-        self.declare_parameter("log_images", True)        # model input images in the 10 Hz step log
+        # model input images in the 10 Hz step log: "float" (as fed to the model), "uint8" (lossless: the model
+        # gets uint8 pixels / 255, so value = stored / 255 exactly, 8x smaller) or "none"
+        self.declare_parameter("log_images", "float")
+        self.declare_parameter("episode_dir", "")         # logger dataset folder; step logs move next to episodes
         self.declare_parameter("min_free_gb", 15.0)       # skip recording below this much free disk
         self.declare_parameter("task", "")
 
@@ -109,7 +113,8 @@ class PolicyPlayerAgent(Node):
         self.hand_qpos_dim = self.get_parameter("hand_qpos_dim").value
         self.logfile_root = self.get_parameter("logfile_root").value
         self.record_episodes = self.get_parameter("record_episodes").value
-        self.log_images = self.get_parameter("log_images").value
+        self.log_images = str(self.get_parameter("log_images").value).lower()
+        self.episode_dir = os.path.expanduser(self.get_parameter("episode_dir").value)
         self.min_free_gb = self.get_parameter("min_free_gb").value
         self.task = self.get_parameter("task").value
         self.episode_meta = None
@@ -225,7 +230,7 @@ class PolicyPlayerAgent(Node):
                 self.abort_arm_init("stopped by operator")
             if self.running_policy:
                 self.running_policy = False
-                self.stop_episode_recording("stopped by operator")
+                self.stop_episode_recording("stopped by operator", step_log=self.log_filename)
                 self.stop_logging()
                 self.get_logger().info("Policy stopped.")
         elif command == "reset":
@@ -260,7 +265,7 @@ class PolicyPlayerAgent(Node):
                 if on_fail is not None:
                     on_fail(msg)
             elif then is not None:
-                then()
+                then(result)
         future.add_done_callback(done)
 
     def start_episode_recording(self):
@@ -303,7 +308,7 @@ class PolicyPlayerAgent(Node):
         # A raw recording left by a crash blocks new recordings: queue it for saving, then start again.
         if "unsaved raw recording" in message:
             self.get_logger().warn("Deployment recording: saving a leftover recording first.")
-            self.call_logger("save_recording", then=lambda: self.call_logger("start_recording"))
+            self.call_logger("save_recording", then=lambda r: self.call_logger("start_recording"))
 
     def free_gb(self):
         return shutil.disk_usage(os.path.expanduser("~")).free / 1e9
@@ -312,16 +317,30 @@ class PolicyPlayerAgent(Node):
         if self.episode_meta is not None and self.free_gb() < self.min_free_gb:
             self.get_logger().error(
                 f"Deployment recording stopped early: under {self.min_free_gb:.0f} GB free. The policy keeps running.")
-            self.stop_episode_recording("disk almost full")
+            self.stop_episode_recording("disk almost full")  # step log keeps running, stays in policy_steps/
 
-    def stop_episode_recording(self, reason):
+    def stop_episode_recording(self, reason, step_log=None):
         if not self.record_episodes or self.episode_meta is None:
             return
         meta = dict(self.episode_meta, steps=self.step_idx, stop_reason=reason,
                     stop_time=datetime.now().astimezone().isoformat(timespec="milliseconds"))
         self.episode_meta = None
-        self.call_logger("stop_recording", then=lambda: self.call_logger(
-            "save_recording", then=lambda: self.add_episode_note(meta)))
+
+        def saved(result):
+            self.add_episode_note(meta)
+            self.attach_step_log(step_log, result.message)
+        self.call_logger("stop_recording", then=lambda r: self.call_logger("save_recording", then=saved))
+
+    def attach_step_log(self, step_log, save_message):
+        """Move the closed step log next to its episode: <episode>.policy_steps.hdf5 (uploaded with it)."""
+        match = re.search(r"(\S+)\.h5", save_message or "")
+        if not step_log or not self.episode_dir or match is None or not os.path.exists(step_log):
+            return
+        target = os.path.join(self.episode_dir, f"{match.group(1)}.policy_steps.hdf5")
+        try:
+            os.replace(step_log, target)
+        except OSError as e:
+            self.get_logger().warn(f"Step log stays at {step_log}: {e}")
 
     def add_episode_note(self, meta):
         """Store the deployment metadata with the saved episode (<episode>.notes.json, synced to HF)."""
@@ -663,11 +682,20 @@ class PolicyPlayerAgent(Node):
             for k, v in action_dict.items():
                 action_group.create_dataset(f"{k}", data=v)
 
+            # publish time (ns, ROS clock): aligns steps with the deployment recording's timestamps
+            self.log_file[f"step_{self.step_idx}"].create_dataset(
+                "stamp_ns", data=np.int64(rclpy.time.Time.from_msg(self.policy_stamp).nanoseconds))
+
             # Log observations in obs_{k} format
             obs_group = self.log_file.create_group(f"step_{self.step_idx}/observations")
             for k, v in obs_dict.items():
-                if not self.log_images and np.ndim(v) == 3:
-                    continue  # model input images (the deployment recording keeps the full-resolution frames)
+                if np.ndim(v) == 3 and self.log_images != "float":
+                    if self.log_images == "none":
+                        continue
+                    pixels = np.rint(np.asarray(v) * 255.0).astype(np.uint8)  # exact: model input = uint8 / 255
+                    if np.array_equal(pixels / 255.0, v):
+                        obs_group.create_dataset(f"{k}", data=pixels).attrs["scale"] = 1.0 / 255.0
+                        continue  # otherwise (not exactly uint8 / 255) fall through and keep the float image
                 obs_group.create_dataset(f"{k}", data=v)
 
             # Log debug information in dbg/{k} format (if available)

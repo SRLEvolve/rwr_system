@@ -184,9 +184,16 @@ resumes from the persistent receipts.
 (`experiments/cfgs/logger/deployment_right.yaml`: both cameras, Franka pose/command/joint states, ORCA
 joints/velocities/commands/temperatures, raw policy outputs). The policy metadata (checkpoint, run, preview flag,
 code versions, steps, stop reason) is attached as the episode note.
+The policy's own 10 Hz step log (exact model inputs: 224x224 images stored losslessly as uint8, value = stored / 255;
+arm/hand inputs, actions, debug tensors, per-step `stamp_ns` on the same clock as the recording) is saved as
+`<episode>.policy_steps.hdf5` and uploaded as `<episode>/policy_steps.hdf5`.
 
 Episodes go to the private dataset `RWR-EVOLVE/policy-deployments` (`hf_repo:=…`) under
 `policy_<run>-<checkpoint>/<episode>/`. With `hf_delete_after_upload:=true` (default) the worker deletes the
 local HDF5, note and previews as soon as every file is listed on the Hub; uploads interrupted by stopping the
 launch resume at the next launch. Recording stops (the policy keeps running) when less than 15 GB is free.
 Options: `record:=false`, `hf_upload:=false`, `task:="…"`, `dataset_name:=…`.
+
+Older step logs in `~/rwr_humble_ws/inference_logs` go to the same dataset under `inference_logs/` with
+`upload_inference_logs.py --directory ~/rwr_humble_ws/inference_logs --delete-after-upload` (local files are
+deleted only after the Hub reports the same SHA-256).
