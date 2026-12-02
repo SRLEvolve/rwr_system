@@ -167,6 +167,9 @@ def main():
     parser.add_argument('--delete-after-upload', action='store_true',
                         help='Delete the local episode (HDF5, notes, cached previews) once every file is '
                              'confirmed on Hugging Face')
+    parser.add_argument('--delete-grace-minutes', type=float, default=10,
+                        help='Keep a saved episode at least this long before deleting it, so notes (n) and '
+                             'discards (d) still work locally')
     args = parser.parse_args()
     if not 0 <= args.crf <= 51:
         parser.error('--crf must be between 0 and 51')
@@ -302,8 +305,10 @@ def upload_step_logs(api, repo, directory, state, state_path, settle_seconds, de
     return failed
 
 
-def delete_uploaded_episode(api, repo, directory, cache, source, state, state_path):
+def delete_uploaded_episode(api, repo, directory, cache, source, state, state_path, grace_seconds=0):
     """Remove a local episode only after the Hub lists every file it should have."""
+    if time.time() - source.stat().st_mtime < grace_seconds:
+        return  # still in the grace period for notes/discards; next pass
     remote = f'{directory.name}/{source.stem}'
     notes = source.with_suffix('.notes.json')
     if notes.exists() and state.get('notes_uploaded', {}).get(source.name) != \
@@ -343,6 +348,7 @@ def run_worker(args, directory, cache):
     api = HfApi()
     # only an explicit --delete-after-upload deletes local data
     delete_after = getattr(args, 'delete_after_upload', False) is True
+    grace = float(getattr(args, 'delete_grace_minutes', 10) or 0) * 60 if delete_after else 0
     ready = False
     reconciled = False
     def progress(phase, episode=None):
@@ -369,7 +375,7 @@ def run_worker(args, directory, cache):
             if done and delete_after and source.name not in state.get('deleted', []):
                 try:
                     failed = upload_notes(api, args.repo, directory, state, state_path) or failed
-                    delete_uploaded_episode(api, args.repo, directory, cache, source, state, state_path)
+                    delete_uploaded_episode(api, args.repo, directory, cache, source, state, state_path, grace)
                 except Exception:
                     failed = True
                     LOG.exception('Could not verify/delete uploaded %s; will retry', source.name)
@@ -416,7 +422,7 @@ def run_worker(args, directory, cache):
                 LOG.info('Uploaded %s', remote)
                 failed = upload_notes(api, args.repo, directory, state, state_path) or failed
                 if delete_after and source.exists():
-                    delete_uploaded_episode(api, args.repo, directory, cache, source, state, state_path)
+                    delete_uploaded_episode(api, args.repo, directory, cache, source, state, state_path, grace)
                 # A discard can arrive while upload_folder is committing.
                 failed = process_deletions(api, args.repo, directory, cache, state, state_path) or failed
             except Exception:

@@ -181,7 +181,9 @@ def launch_setup(context, *args, **kwargs):
             cmd=["nice", "-n", "10", sys.executable, worker, "--directory", directory,
                  "--repo", LaunchConfiguration("hf_repo").perform(context),
                  "--crf", LaunchConfiguration("hf_video_crf").perform(context)] +
-                (["--include-existing"] if LaunchConfiguration("hf_include_existing").perform(context).lower() == "true" else []),
+                (["--include-existing"] if LaunchConfiguration("hf_include_existing").perform(context).lower() == "true" else []) +
+                # delete the local episode once everything is confirmed on HF (after a grace period for n/d)
+                (["--delete-after-upload"] if LaunchConfiguration("hf_delete_after_upload").perform(context).lower() == "true" else []),
             output="screen",
         ))
     return camera_nodes + hand_nodes + [rokoko_node, logger_node, arm_teleop_node] + upload_workers + (
@@ -205,6 +207,7 @@ def generate_launch_description():
         "hf_repo": "RWR-EVOLVE/rollout-videos",
         "hf_video_crf": "23",
         "hf_include_existing": "true",
+        "hf_delete_after_upload": "true",
         # Teleop mapping for our station (upstream: "0.0" and ""): hand translation rotated 180 deg about
         # world z, wrist rotation change about world x and y (roll, pitch) inverted (measured 2026-11-18).
         "coil_yaw_deg": "180.0",

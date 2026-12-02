@@ -112,7 +112,8 @@ def launch_setup(context, *args, **kwargs):
             nodes.append(ExecuteProcess(
                 cmd=["nice", "-n", "10", sys.executable, worker, "--directory", episode_dir, "--repo", hf_repo,
                      "--crf", LaunchConfiguration("hf_video_crf").perform(context), "--include-existing"] +
-                    (["--delete-after-upload"] if LaunchConfiguration("hf_delete_after_upload").perform(context) == "true" else []),
+                    (["--delete-after-upload", "--delete-grace-minutes", "1"]
+                     if LaunchConfiguration("hf_delete_after_upload").perform(context) == "true" else []),
                 output="screen",
             ))
 

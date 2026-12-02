@@ -197,3 +197,13 @@ Options: `record:=false`, `hf_upload:=false`, `task:="…"`, `dataset_name:=…`
 Older step logs in `~/rwr_humble_ws/inference_logs` go to the same dataset under `inference_logs/` with
 `upload_inference_logs.py --directory ~/rwr_humble_ws/inference_logs --delete-after-upload` (local files are
 deleted only after the Hub reports the same SHA-256).
+
+## Local deletion after upload
+
+Both launches pass `--delete-after-upload` (`hf_delete_after_upload:=true`, default). Once every file of an
+episode (`recording.h5`, camera MP4s, `metadata.json`, `notes.json`, and for policy runs `policy_steps.hdf5`) is
+listed on the Hub, the worker deletes the local HDF5, note and cached copies. Demonstrations are kept for a
+10-minute grace period after saving, so `n` (note) and `d` (discard) keep working; policy runs for 1 minute. The
+small receipts in `.hf-videos/<hash>/` (state.json, metadata.json) stay so nothing is uploaded twice. With
+`hf_include_existing:=true` this also cleans up already-uploaded episodes of the selected dataset at launch.
+Use `hf_delete_after_upload:=false` to keep local copies.
