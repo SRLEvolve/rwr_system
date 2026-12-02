@@ -7,7 +7,7 @@ import rosbag2_py
 from rclpy.serialization import deserialize_message
 from std_msgs.msg import Float32MultiArray, String
 from geometry_msgs.msg import PoseStamped
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import Image, JointState
 from ingress.msg import CameraIntrinsics
 from cv_bridge import CvBridge  
 bridge = CvBridge()
@@ -40,7 +40,7 @@ def convert_to_h5(input_bag_path: str, output_h5_path: str):
             msg_type_str = topic_type_map[topic_name]
             # Accept standard ROS type names and legacy bags containing only class names.
             msg_class = {cls.__name__: cls for cls in (
-                Image, PoseStamped, Float32MultiArray, String, CameraIntrinsics
+                Image, PoseStamped, Float32MultiArray, String, CameraIntrinsics, JointState
             )}.get(msg_type_str.rsplit("/", 1)[-1])
 
             if msg_class is None:
@@ -60,6 +60,17 @@ def convert_to_h5(input_bag_path: str, output_h5_path: str):
                 matrix = np.array([[msg.fx, 0, msg.cx], [0, msg.fy, msg.cy], [0, 0, 1]])
                 h5_file[topic_name].create_dataset(f"{timestamp}", data=matrix)
                 h5_file[topic_name].attrs["distortion"] = msg.disto
+
+            elif isinstance(msg, JointState):
+                # 3 x n: rows position / velocity / effort (NaN where the message leaves a field empty)
+                n = len(msg.name) or max(len(msg.position), len(msg.velocity), len(msg.effort))
+                rows = np.full((3, n), np.nan)
+                for i, values in enumerate((msg.position, msg.velocity, msg.effort)):
+                    rows[i, :len(values)] = values
+                h5_file[topic_name].create_dataset(f"{timestamp}", data=rows)
+                if "joint_names" not in h5_file[topic_name].attrs:
+                    h5_file[topic_name].attrs["joint_names"] = list(msg.name)
+                    h5_file[topic_name].attrs["rows"] = ["position", "velocity", "effort"]
 
             elif isinstance(msg, Float32MultiArray):
                 # For Float32MultiArray, save the data array

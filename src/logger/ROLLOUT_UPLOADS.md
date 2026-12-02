@@ -176,3 +176,17 @@ The full-data migration uses the user services `rollout-full-blue` and
 They share the normal per-directory worker lock with launch-started workers.
 After a reboot, the normal recording launch starts the updated uploader and
 resumes from the persistent receipts.
+
+## Policy deployments
+
+`run_policy_inference.launch.py` records every policy run with the same logger, save queue and uploader
+(`record:=true` by default). Each `start`…`stop` of the policy is one episode with all sensors
+(`experiments/cfgs/logger/deployment_right.yaml`: both cameras, Franka pose/command/joint states, ORCA
+joints/velocities/commands/temperatures, raw policy outputs). The policy metadata (checkpoint, run, preview flag,
+code versions, steps, stop reason) is attached as the episode note.
+
+Episodes go to the private dataset `RWR-EVOLVE/policy-deployments` (`hf_repo:=…`) under
+`policy_<run>-<checkpoint>/<episode>/`. With `hf_delete_after_upload:=true` (default) the worker deletes the
+local HDF5, note and previews as soon as every file is listed on the Hub; uploads interrupted by stopping the
+launch resume at the next launch. Recording stops (the policy keeps running) when less than 15 GB is free.
+Options: `record:=false`, `hf_upload:=false`, `task:="…"`, `dataset_name:=…`.

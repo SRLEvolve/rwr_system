@@ -164,6 +164,9 @@ def main():
     parser.add_argument('--once', action='store_true', help='Process pending episodes once, then exit')
     parser.add_argument('--crf', type=int, default=23)
     parser.add_argument('--settle-seconds', type=float, default=15)
+    parser.add_argument('--delete-after-upload', action='store_true',
+                        help='Delete the local episode (HDF5, notes, cached previews) once every file is '
+                             'confirmed on Hugging Face')
     args = parser.parse_args()
     if not 0 <= args.crf <= 51:
         parser.error('--crf must be between 0 and 51')
@@ -259,6 +262,30 @@ def reconcile_uploads(api, repo, directory, cache, state):
     LOG.info('Checked Hugging Face upload receipts for %d local episodes', len(recorded))
 
 
+def delete_uploaded_episode(api, repo, directory, cache, source, state, state_path):
+    """Remove a local episode only after the Hub lists every file it should have."""
+    remote = f'{directory.name}/{source.stem}'
+    notes = source.with_suffix('.notes.json')
+    if notes.exists() and state.get('notes_uploaded', {}).get(source.name) != \
+            hashlib.sha256(notes.read_bytes()).hexdigest():
+        return  # notes not uploaded yet (e.g. still being written); next pass
+    metadata = json.loads((cache / source.stem / 'metadata.json').read_text())
+    expected = ['recording.h5', 'metadata.json', *(c['file'] for c in metadata['cameras'])]
+    if notes.exists():
+        expected.append('notes.json')
+    files = set(api.list_repo_files(repo_id=repo, repo_type='dataset'))
+    missing = [f for f in expected if f'{remote}/{f}' not in files]
+    if missing:
+        LOG.warning('Not deleting %s: missing on Hugging Face: %s', source.name, missing)
+        return
+    source.unlink()
+    notes.unlink(missing_ok=True)
+    shutil.rmtree(cache / source.stem, ignore_errors=True)
+    state.setdefault('purged', []).append(source.name)
+    write_json(state_path, state)
+    LOG.info('Deleted local copy of %s (all %d files confirmed on %s)', source.name, len(expected), repo)
+
+
 def run_worker(args, directory, cache):
     state_path = cache / 'state.json'
     state = json.loads(state_path.read_text()) if state_path.exists() else {
@@ -294,8 +321,16 @@ def run_worker(args, directory, cache):
         failed = upload_notes(api, args.repo, directory, state, state_path) or failed
         failed = process_deletions(api, args.repo, directory, cache, state, state_path) or failed
         for source in sorted(directory.glob('*.h5')):
-            if (source.name in state['skipped']
-                    or (source.name in state['uploaded'] and source.name in state['raw_uploaded'])
+            done = source.name in state['uploaded'] and source.name in state['raw_uploaded']
+            if done and args.delete_after_upload and source.name not in state.get('deleted', []):
+                try:
+                    failed = upload_notes(api, args.repo, directory, state, state_path) or failed
+                    delete_uploaded_episode(api, args.repo, directory, cache, source, state, state_path)
+                except Exception:
+                    failed = True
+                    LOG.exception('Could not verify/delete uploaded %s; will retry', source.name)
+                continue
+            if (source.name in state['skipped'] or done
                     or source.name in state.get('deleted', [])):
                 continue
             try:
@@ -336,6 +371,8 @@ def run_worker(args, directory, cache):
                     write_json(state_path, state)
                 LOG.info('Uploaded %s', remote)
                 failed = upload_notes(api, args.repo, directory, state, state_path) or failed
+                if args.delete_after_upload and source.exists():
+                    delete_uploaded_episode(api, args.repo, directory, cache, source, state, state_path)
                 # A discard can arrive while upload_folder is committing.
                 failed = process_deletions(api, args.repo, directory, cache, state, state_path) or failed
             except Exception:

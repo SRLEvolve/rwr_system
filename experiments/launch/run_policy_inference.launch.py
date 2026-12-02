@@ -1,4 +1,4 @@
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch import LaunchDescription
 from launch_ros.actions import Node
@@ -10,6 +10,14 @@ from ament_index_python.packages import get_package_share_directory
 # that match the training data.
 #
 # ros2 launch experiments run_policy_inference.launch.py policy_ckpt_path:=/path/to/policy.ckpt
+#
+# record:=true (default): every start..stop of the policy is one episode, recorded by the demo logger with
+# cfgs/logger/deployment_right.yaml (both cameras, Franka pose/command/joint states, ORCA joints/commands/temps,
+# raw policy outputs) into <record_path>/<dataset_name>/<time>.h5, plus <time>.notes.json with the policy
+# metadata. The upload worker sends each finished episode to the private HF dataset hf_repo (as for the
+# demonstrations, src/logger/ROLLOUT_UPLOADS.md) and deletes the local copy once every file is confirmed there
+# (hf_delete_after_upload). Uploads left unfinished resume at the next launch. Don't run this together with
+# record_demonstration.
 
 def launch_setup(context, *args, **kwargs):
     # Get the launch arguments
@@ -25,6 +33,14 @@ def launch_setup(context, *args, **kwargs):
             "inference_config_cube_sorting.yaml",
         )
 
+    record = LaunchConfiguration("record").perform(context) == "true"
+    ckpt = os.path.abspath(os.path.expanduser(policy_ckpt_path.perform(context)))
+    run_name = os.path.basename(os.path.dirname(os.path.dirname(ckpt)))
+    dataset_name = LaunchConfiguration("dataset_name").perform(context) or \
+        f"policy_{run_name}-{os.path.splitext(os.path.basename(ckpt))[0]}"
+    record_path = os.path.expanduser(LaunchConfiguration("record_path").perform(context))
+    episode_dir = os.path.join(record_path, dataset_name)
+
     policy_node = Node(
         package='experiments',
         executable='model_inference_node.py',
@@ -33,7 +49,11 @@ def launch_setup(context, *args, **kwargs):
         parameters=[{
             "policy_ckpt_path": policy_ckpt_path,
             "inference_cfg_file": inference_cfg_file,
-            "logfile_root": "inference_logs",
+            # 10 Hz step log; while recording it goes next to the episodes, without the model input images
+            "logfile_root": os.path.join(episode_dir, "policy_steps") if record else "inference_logs",
+            "log_images": not record,
+            "record_episodes": record,
+            "task": LaunchConfiguration("task").perform(context),
             "preview": LaunchConfiguration("preview").perform(context) == "true",
             "allow_arm_init": LaunchConfiguration("allow_arm_init").perform(context) == "true",
             "arm_init_pose": ParameterValue(LaunchConfiguration("arm_init_pose"), value_type=str),
@@ -65,6 +85,32 @@ def launch_setup(context, *args, **kwargs):
                 "hand_controller/calibrate": False,
             }],
         ))
+
+    if record:
+        hf_repo = LaunchConfiguration("hf_repo").perform(context)
+        nodes.append(Node(
+            package="logger",
+            executable="logger_node.py",
+            name="logger_node",
+            output="screen",
+            parameters=[{
+                "topics_and_types_path": os.path.join(
+                    get_package_share_directory("experiments"), "cfgs", "logger", "deployment_right.yaml"),
+                "storage_base_path": record_path,
+                "data_name": ParameterValue(dataset_name, value_type=str),
+                "hf_repo": hf_repo,
+            }],
+        ))
+        if LaunchConfiguration("hf_upload").perform(context) == "true":
+            import sys
+            from ament_index_python.packages import get_package_prefix
+            worker = os.path.join(get_package_prefix("logger"), "lib", "logger", "upload_rollout_videos.py")
+            nodes.append(ExecuteProcess(
+                cmd=["nice", "-n", "10", sys.executable, worker, "--directory", episode_dir, "--repo", hf_repo,
+                     "--crf", LaunchConfiguration("hf_video_crf").perform(context), "--include-existing"] +
+                    (["--delete-after-upload"] if LaunchConfiguration("hf_delete_after_upload").perform(context) == "true" else []),
+                output="screen",
+            ))
 
     return [*nodes, policy_node]
 
@@ -115,8 +161,28 @@ def generate_launch_description():
         description="Operator-confirmed [x, y, z, qx, qy, qz, qw] in the configured arm command frame.",
     )
 
+    record_args = [
+        DeclareLaunchArgument("record", default_value="true", choices=["true", "false"],
+                              description="Record every policy run as one episode (sim-to-real comparison)."),
+        DeclareLaunchArgument("record_path", default_value="~/rwr_humble_ws/data/deployments",
+                              description="Root folder for deployment recordings."),
+        DeclareLaunchArgument("dataset_name", default_value="",
+                              description="Episode folder name. Empty: policy_<run>-<checkpoint>."),
+        DeclareLaunchArgument("task", default_value="",
+                              description="Task description stored with each episode."),
+        DeclareLaunchArgument("hf_upload", default_value="true", choices=["true", "false"],
+                              description="Upload recorded episodes to the Hugging Face dataset hf_repo."),
+        DeclareLaunchArgument("hf_repo", default_value="RWR-EVOLVE/policy-deployments",
+                              description="Private HF dataset for deployment recordings."),
+        DeclareLaunchArgument("hf_delete_after_upload", default_value="true", choices=["true", "false"],
+                              description="Delete each local episode once all its files are confirmed on HF."),
+        DeclareLaunchArgument("hf_video_crf", default_value="23",
+                              description="H.264 quality of the uploaded preview videos (lower = better)."),
+    ]
+
     # Return the LaunchDescription with all the launch arguments and nodes
     return LaunchDescription([
+        *record_args,
         policy_ckpt_arg,
         inference_cfg_arg,
         oakd_config_arg,

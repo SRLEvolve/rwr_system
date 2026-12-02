@@ -38,7 +38,14 @@ from srl_il.export.policy import get_policy_from_ckpt
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, HistoryPolicy
 
 import h5py
+import json
 import os
+import shutil
+import socket
+from datetime import datetime
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParametersAtomically
+from std_srvs.srv import Trigger
 
 class CameraListener(Node):
     def __init__(self, camera_topic, name, node):
@@ -90,11 +97,31 @@ class PolicyPlayerAgent(Node):
                 raise ValueError("arm_init_pose must be [x, y, z, qx, qy, qz, qw] with a unit quaternion")
             self.arm_init_target = target
         self.declare_parameter("logfile_root", "")      # root directory for logging
+        # Deployment recording: drive the demo logger (logger_node.py) so every start..stop of the policy is
+        # saved as one episode (all sensors, see cfgs/logger/deployment_right.yaml) and uploaded like the demos.
+        self.declare_parameter("record_episodes", False)
+        self.declare_parameter("log_images", True)        # model input images in the 10 Hz step log
+        self.declare_parameter("min_free_gb", 15.0)       # skip recording below this much free disk
+        self.declare_parameter("task", "")
 
         self.declare_parameter("inference_cfg_file", "")
         self.policy_ckpt_path = self.get_parameter("policy_ckpt_path").value
         self.hand_qpos_dim = self.get_parameter("hand_qpos_dim").value
         self.logfile_root = self.get_parameter("logfile_root").value
+        self.record_episodes = self.get_parameter("record_episodes").value
+        self.log_images = self.get_parameter("log_images").value
+        self.min_free_gb = self.get_parameter("min_free_gb").value
+        self.task = self.get_parameter("task").value
+        self.episode_meta = None
+        if self.record_episodes:
+            self.logger_clients = {
+                name: self.create_client(Trigger, f"/demo_logger/{name}")
+                for name in ("start_recording", "stop_recording", "save_recording")
+            }
+            self.note_client = self.create_client(SetParametersAtomically, "/demo_logger/add_note")
+            # Raw camera bags grow ~90 MB/s until the background save compresses them: stop recording
+            # (never the policy) before the disk fills up.
+            self.create_timer(2.0, self.check_disk_space)
 
         self.control_freq_hz = 10
         self.max_observation_age = 2.0 / self.control_freq_hz
@@ -185,6 +212,7 @@ class PolicyPlayerAgent(Node):
                 self.get_logger().warn("Arm initialization is pending or failed. Finish it, retry init_arm, or reset.")
                 return
             if not self.running_policy:
+                self.start_episode_recording()
                 self.start_logging()
                 self.policy.reset_policy()
                 self.policy_stamp = None
@@ -195,6 +223,7 @@ class PolicyPlayerAgent(Node):
                 self.abort_arm_init("stopped by operator")
             if self.running_policy:
                 self.running_policy = False
+                self.stop_episode_recording("stopped by operator")
                 self.stop_logging()
                 self.get_logger().info("Policy stopped.")
         elif command == "reset":
@@ -212,6 +241,94 @@ class PolicyPlayerAgent(Node):
             rclpy.try_shutdown()
         else:
             self.get_logger().warn(f"Unknown command: {command}")
+
+    # ---------- deployment recording (demo logger services) ----------
+    def call_logger(self, name, then=None, on_fail=None):
+        client = self.logger_clients[name]
+        if not client.service_is_ready():
+            self.get_logger().error(f"Deployment recording: /demo_logger/{name} not available, episode not recorded.")
+            return
+        future = client.call_async(Trigger.Request())
+
+        def done(f):
+            result = f.result()
+            if result is None or not result.success:
+                msg = result.message if result is not None else "no response"
+                self.get_logger().warn(f"Deployment recording: {name} failed: {msg}")
+                if on_fail is not None:
+                    on_fail(msg)
+            elif then is not None:
+                then()
+        future.add_done_callback(done)
+
+    def start_episode_recording(self):
+        if not self.record_episodes:
+            return
+        free_gb = self.free_gb()
+        if free_gb < self.min_free_gb:
+            self.get_logger().error(
+                f"Deployment recording skipped: only {free_gb:.0f} GB free (min {self.min_free_gb:.0f} GB). "
+                "Move data off the laptop.")
+            self.episode_meta = None
+            return
+        run_dir = os.path.dirname(os.path.dirname(os.path.abspath(self.policy_ckpt_path)))
+
+        def read(path):
+            try:
+                with open(path) as f:
+                    return dict(line.split(": ", 1) for line in f.read().splitlines() if ": " in line)
+            except OSError:
+                return None
+        ws = os.path.expanduser("~/rwr_humble_ws")
+        self.episode_meta = {
+            "type": "policy_deployment",
+            "task": self.task,
+            "run": os.path.basename(run_dir),
+            "checkpoint": os.path.basename(self.policy_ckpt_path),
+            "policy_ckpt_path": os.path.abspath(self.policy_ckpt_path),
+            "preview": self.preview,
+            "control_freq_hz": self.control_freq_hz,
+            "inference_cfg_file": os.path.basename(self.inference_cfg_file),
+            "train_code_version": read(os.path.join(run_dir, "CODE_VERSION")),
+            "rwr_system_code_version": read(os.path.join(ws, "src", "rwr_system", "CODE_VERSION")),
+            "rwr_il_code_version": read(os.path.join(ws, "rwr_il", "CODE_VERSION")),
+            "host": socket.gethostname(),
+            "start_time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+        }
+        self.call_logger("start_recording", on_fail=self.rescue_leftover_bag)
+
+    def rescue_leftover_bag(self, message):
+        # A raw recording left by a crash blocks new recordings: queue it for saving, then start again.
+        if "unsaved raw recording" in message:
+            self.get_logger().warn("Deployment recording: saving a leftover recording first.")
+            self.call_logger("save_recording", then=lambda: self.call_logger("start_recording"))
+
+    def free_gb(self):
+        return shutil.disk_usage(os.path.expanduser("~")).free / 1e9
+
+    def check_disk_space(self):
+        if self.episode_meta is not None and self.free_gb() < self.min_free_gb:
+            self.get_logger().error(
+                f"Deployment recording stopped early: under {self.min_free_gb:.0f} GB free. The policy keeps running.")
+            self.stop_episode_recording("disk almost full")
+
+    def stop_episode_recording(self, reason):
+        if not self.record_episodes or self.episode_meta is None:
+            return
+        meta = dict(self.episode_meta, steps=self.step_idx, stop_reason=reason,
+                    stop_time=datetime.now().astimezone().isoformat(timespec="milliseconds"))
+        self.episode_meta = None
+        self.call_logger("stop_recording", then=lambda: self.call_logger(
+            "save_recording", then=lambda: self.add_episode_note(meta)))
+
+    def add_episode_note(self, meta):
+        """Store the deployment metadata with the saved episode (<episode>.notes.json, synced to HF)."""
+        if not self.note_client.service_is_ready():
+            return
+        value = ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=json.dumps(meta)[:8000])
+        req = SetParametersAtomically.Request(parameters=[Parameter(name="note", value=value)])
+        self.note_client.call_async(req).add_done_callback(lambda f: self.get_logger().info(
+            f"Deployment episode saved: {f.result().result.reason if f.result() else 'note failed'}"))
 
     def start_logging(self):
         """Start a new log file for the policy."""
@@ -519,6 +636,8 @@ class PolicyPlayerAgent(Node):
             # Log observations in obs_{k} format
             obs_group = self.log_file.create_group(f"step_{self.step_idx}/observations")
             for k, v in obs_dict.items():
+                if not self.log_images and np.ndim(v) == 3:
+                    continue  # model input images (the deployment recording keeps the full-resolution frames)
                 obs_group.create_dataset(f"{k}", data=v)
 
             # Log debug information in dbg/{k} format (if available)
