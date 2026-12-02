@@ -106,16 +106,38 @@ def launch_setup(context, *args, **kwargs):
             }],
         ))
         if LaunchConfiguration("hf_upload").perform(context) == "true":
+            import shutil
             import sys
             from ament_index_python.packages import get_package_prefix
             worker = os.path.join(get_package_prefix("logger"), "lib", "logger", "upload_rollout_videos.py")
-            nodes.append(ExecuteProcess(
-                cmd=["nice", "-n", "10", sys.executable, worker, "--directory", episode_dir, "--repo", hf_repo,
-                     "--crf", LaunchConfiguration("hf_video_crf").perform(context), "--include-existing"] +
-                    (["--delete-after-upload", "--delete-grace-minutes", "1"]
-                     if LaunchConfiguration("hf_delete_after_upload").perform(context) == "true" else []),
-                output="screen",
-            ))
+            cmd = [sys.executable, worker, "--directory", episode_dir, "--repo", hf_repo,
+                   "--crf", LaunchConfiguration("hf_video_crf").perform(context), "--include-existing",
+                   "--exit-when-idle", "10"]
+            if LaunchConfiguration("hf_delete_after_upload").perform(context) == "true":
+                cmd += ["--delete-after-upload", "--delete-grace-minutes", "1"]
+            if shutil.which("systemd-run"):
+                # Own user service, so uploads finish even after this launch is stopped (Ctrl+C); it exits once
+                # nothing is left. A second worker for the same folder waits on the uploader's lock.
+                unit = f"policy-upload-{os.getpid()}"
+                log = os.path.join(record_path, "upload.log")
+                os.makedirs(record_path, exist_ok=True)
+                nodes.append(ExecuteProcess(
+                    cmd=["systemd-run", "--user", "--collect", f"--unit={unit}", "--nice=10",
+                         "--property=IOSchedulingClass=idle", "--", "bash", "-c",
+                         " ".join(f"'{c}'" for c in cmd) + f" >> '{log}' 2>&1"],
+                    output="screen",
+                ))
+            else:
+                nodes.append(ExecuteProcess(cmd=["nice", "-n", "10", *cmd], output="screen"))
+
+    if LaunchConfiguration("enable_policy_runner").perform(context) == "true":
+        nodes.append(Node(
+            package="experiments",
+            executable="policy_runner.py",
+            name="policy_runner",
+            output="screen",
+            prefix="gnome-terminal --",
+        ))
 
     return [*nodes, policy_node]
 
@@ -181,6 +203,8 @@ def generate_launch_description():
                               description="Private HF dataset for deployment recordings."),
         DeclareLaunchArgument("hf_delete_after_upload", default_value="true", choices=["true", "false"],
                               description="Delete each local episode once all its files are confirmed on HF."),
+        DeclareLaunchArgument("enable_policy_runner", default_value="true", choices=["true", "false"],
+                              description="Open the keyboard window (Enter start/stop, s save, d discard)."),
         DeclareLaunchArgument("hf_video_crf", default_value="23",
                               description="H.264 quality of the uploaded preview videos (lower = better)."),
     ]

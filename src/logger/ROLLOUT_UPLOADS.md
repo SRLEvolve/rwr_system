@@ -207,3 +207,14 @@ listed on the Hub, the worker deletes the local HDF5, note and cached copies. De
 small receipts in `.hf-videos/<hash>/` (state.json, metadata.json) stay so nothing is uploaded twice. With
 `hf_include_existing:=true` this also cleans up already-uploaded episodes of the selected dataset at launch.
 Use `hf_delete_after_upload:=false` to keep local copies.
+
+## Policy runs: save or discard
+
+`run_policy_inference.launch.py` opens a keyboard window (`policy_runner.py`, `enable_policy_runner:=false` to
+skip): **Enter** starts/stops the policy; after every stop the run waits for **s** (save: note + step log are
+attached, then it uploads and is deleted locally) or **d** (discard: deleted from disk immediately). The policy
+cannot start again until you decide. A recording left by a launch stopped with Ctrl+C is offered for save/discard
+at the next launch. In idle, **d** deletes the last saved run of this session (local and Hugging Face).
+The same works without the window: `ros2 topic pub --once /model_inference_command std_msgs/msg/String
+"{data: save}"` (or `discard`). The upload worker runs as its own user service (log:
+`data/deployments/upload.log`), so uploads finish after the launch ends; it exits 10 minutes after the last upload.

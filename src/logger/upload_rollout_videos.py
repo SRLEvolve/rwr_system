@@ -167,6 +167,9 @@ def main():
     parser.add_argument('--delete-after-upload', action='store_true',
                         help='Delete the local episode (HDF5, notes, cached previews) once every file is '
                              'confirmed on Hugging Face')
+    parser.add_argument('--exit-when-idle', type=float, default=0, metavar='MINUTES',
+                        help='Exit after this many minutes with nothing left to upload or delete (0: run forever). '
+                             'Lets a worker started for one session finish its uploads after the session ends')
     parser.add_argument('--delete-grace-minutes', type=float, default=10,
                         help='Keep a saved episode at least this long before deleting it, so notes (n) and '
                              'discards (d) still work locally')
@@ -280,6 +283,12 @@ def upload_step_logs(api, repo, directory, state, state_path, settle_seconds, de
     receipts = state.setdefault('step_logs_uploaded', {})
     for path in sorted(directory.glob('*.policy_steps.hdf5')):
         try:
+            episode = path.name.removesuffix('.policy_steps.hdf5') + '.h5'
+            discarded = list(directory.glob('.hf-videos/*/delete-requests/' + episode))
+            if episode in state.get('deleted', []) or discarded:
+                path.unlink()  # episode was discarded: its step log goes too
+                LOG.info('Deleted step log of discarded episode %s', episode)
+                continue
             if time.time() - path.stat().st_mtime < settle_seconds:
                 continue
             remote = f"{directory.name}/{path.name.removesuffix('.policy_steps.hdf5')}/policy_steps.hdf5"
@@ -331,6 +340,22 @@ def delete_uploaded_episode(api, repo, directory, cache, source, state, state_pa
     LOG.info('Deleted local copy of %s (all %d files confirmed on %s)', source.name, len(expected), repo)
 
 
+def pending_work(directory, state, delete_after):
+    """Anything a worker still has to do: recordings being saved, episodes to upload or delete, step logs."""
+    # (an unsaved rosbag2 waiting for save/discard is not upload work: it needs the operator, not this worker)
+    if any(p.is_dir() for p in (directory / '.save-queue').glob('*')):
+        return True
+    if any(directory.glob('*.policy_steps.hdf5')):
+        return True
+    done = set(state.get('uploaded', [])) & set(state.get('raw_uploaded', []))
+    for source in directory.glob('*.h5'):
+        if source.name in state.get('skipped', []) or source.name in state.get('deleted', []):
+            continue
+        if delete_after or source.name not in done:
+            return True
+    return False
+
+
 def run_worker(args, directory, cache):
     state_path = cache / 'state.json'
     state = json.loads(state_path.read_text()) if state_path.exists() else {
@@ -354,6 +379,7 @@ def run_worker(args, directory, cache):
     def progress(phase, episode=None):
         write_json(cache / 'progress.json', {'phase': phase, 'episode': episode, 'updated_at': time.time()})
     LOG.info('Watching %s -> %s (CRF %s)', directory, args.repo, args.crf)
+    idle_since = None
     while True:
         progress('checking queue')
         failed = False
@@ -432,6 +458,15 @@ def run_worker(args, directory, cache):
         progress('retrying failed uploads' if failed else 'waiting for episodes')
         if args.once:
             raise SystemExit(1 if failed else 0)
+        idle_limit = float(getattr(args, 'exit_when_idle', 0) or 0) * 60
+        if idle_limit > 0:
+            if failed or pending_work(directory, state, delete_after):
+                idle_since = None
+            else:
+                idle_since = idle_since or time.time()
+                if time.time() - idle_since > idle_limit:
+                    LOG.info('Nothing left to upload for %.0f min; exiting', idle_limit / 60)
+                    return
         time.sleep(30 if failed else 5)
 
 

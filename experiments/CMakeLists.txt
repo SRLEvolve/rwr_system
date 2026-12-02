@@ -30,6 +30,7 @@ install(PROGRAMS
   run_teleop_rokoko.py
   gesture_runner.py
   keyboard_runner.py
+  policy_runner.py
   run_keyboard_teleop_franka.py
   rl_inference/cube_detection_node.py
   rl_inference/policy_inference_cube_spin_v2.py

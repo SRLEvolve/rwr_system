@@ -118,10 +118,16 @@ class PolicyPlayerAgent(Node):
         self.min_free_gb = self.get_parameter("min_free_gb").value
         self.task = self.get_parameter("task").value
         self.episode_meta = None
+        self.last_episode = None   # stem of the last saved episode (for "discard")
+        # After "stop" a recorded run waits for the operator: "save" (upload) or "discard" (delete now).
+        self.pending = None
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.state_pub = self.create_publisher(ROSString, "/policy_inference/state", latched)
         if self.record_episodes:
             self.logger_clients = {
                 name: self.create_client(Trigger, f"/demo_logger/{name}")
-                for name in ("start_recording", "stop_recording", "save_recording")
+                for name in ("start_recording", "stop_recording", "save_recording",
+                             "discard_recording", "delete_last_recording")
             }
             self.note_client = self.create_client(SetParametersAtomically, "/demo_logger/add_note")
             # Raw camera bags grow ~90 MB/s until the background save compresses them: stop recording
@@ -209,6 +215,10 @@ class PolicyPlayerAgent(Node):
 
         # --- Timer for policy execution ---
         self.policy_timer = self.create_timer(1 / self.control_freq_hz, self.run_policy_cb)
+        if self.record_episodes and self.episode_dir and os.path.isdir(os.path.join(self.episode_dir, "rosbag2")):
+            self.pending = {"kind": "leftover", "meta": None, "step_log": None}
+            self.get_logger().warn("An unsaved recording from a previous session exists: save (s) or discard (d) it.")
+        self.publish_state()
         # Maintain a step counter to name groups incrementally
 
     def command_callback(self, msg: ROSString):
@@ -219,20 +229,31 @@ class PolicyPlayerAgent(Node):
                 self.get_logger().warn("Arm initialization is pending or failed. Finish it, retry init_arm, or reset.")
                 return
             if not self.running_policy:
+                if self.decision_needed():
+                    return
                 self.start_episode_recording()
                 self.start_logging()
                 self.policy.reset_policy()
                 self.policy_stamp = None
                 self.running_policy = True
                 self.get_logger().info("Policy started.")
+                self.publish_state()
         elif command == "stop":
             if self.arm_init_deadline is not None:
                 self.abort_arm_init("stopped by operator")
             if self.running_policy:
                 self.running_policy = False
-                self.stop_episode_recording("stopped by operator", step_log=self.log_filename)
+                step_log = self.log_filename
                 self.stop_logging()
                 self.get_logger().info("Policy stopped.")
+                self.hold_episode("stopped by operator", step_log)
+                self.publish_state()
+        elif command == "save":
+            self.save_pending()
+        elif command == "discard":
+            # Throw away a bad run: the stopped/running one (deleted from disk at once), or else the last saved
+            # one of this session (local + Hugging Face).
+            self.discard_episode()
         elif command == "reset":
             if self.running_policy or self.arm_init_deadline is not None:
                 self.get_logger().warn("Stop policy execution or arm initialization before resetting.")
@@ -244,6 +265,8 @@ class PolicyPlayerAgent(Node):
         elif command == "init_arm":
             self.start_arm_init()
         elif command == "quit":
+            if self.pending is not None:
+                self.get_logger().warn("Quitting with an unsaved recording; you'll be asked to save or discard it next time.")
             self.get_logger().info("Exiting.")
             rclpy.try_shutdown()
         else:
@@ -302,13 +325,64 @@ class PolicyPlayerAgent(Node):
             "host": socket.gethostname(),
             "start_time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
         }
-        self.call_logger("start_recording", on_fail=self.rescue_leftover_bag)
+        self.call_logger("start_recording")
 
-    def rescue_leftover_bag(self, message):
-        # A raw recording left by a crash blocks new recordings: queue it for saving, then start again.
-        if "unsaved raw recording" in message:
-            self.get_logger().warn("Deployment recording: saving a leftover recording first.")
-            self.call_logger("save_recording", then=lambda r: self.call_logger("start_recording"))
+    # ---------- save / discard decision ----------
+    def publish_state(self):
+        if self.running_policy:
+            state, detail = "running", "Policy running (recording)" if self.episode_meta else "Policy running"
+        elif self.pending is not None:
+            state = "pending"
+            detail = ("Unsaved recording from a previous session" if self.pending["kind"] == "leftover"
+                      else f"Run stopped after {self.pending['meta']['steps']} steps")
+        else:
+            state, detail = "idle", "Ready"
+        self.state_pub.publish(ROSString(data=json.dumps({
+            "state": state, "detail": detail, "recording": bool(self.record_episodes),
+            "last_saved": self.last_episode})))
+
+    def decision_needed(self):
+        """True (and tell the operator) while a stopped run waits for save/discard."""
+        if not self.record_episodes:
+            return False
+        if self.pending is None and self.episode_dir and os.path.isdir(os.path.join(self.episode_dir, "rosbag2")):
+            self.pending = {"kind": "leftover", "meta": None, "step_log": None}  # e.g. launch stopped with Ctrl+C
+        if self.pending is None:
+            return False
+        self.get_logger().warn("Save (s) or discard (d) the last recording before starting the policy again.")
+        self.publish_state()
+        return True
+
+    def hold_episode(self, reason, step_log):
+        """Stop recording but keep the run until the operator saves or discards it."""
+        if not self.record_episodes or self.episode_meta is None:
+            return
+        meta = dict(self.episode_meta, steps=self.step_idx, stop_reason=reason,
+                    stop_time=datetime.now().astimezone().isoformat(timespec="milliseconds"))
+        self.episode_meta = None
+        self.pending = {"kind": "run", "meta": meta, "step_log": step_log}
+        self.call_logger("stop_recording")
+        self.get_logger().info("Recording stopped. Save (s) or discard (d) it.")
+
+    def save_pending(self):
+        if self.running_policy:
+            self.get_logger().warn("Stop the policy first, then save.")
+            return
+        if self.pending is None and not self.decision_needed():
+            self.get_logger().warn("Nothing to save.")
+            return
+        pending, self.pending = self.pending, None
+
+        def saved(result):
+            match = re.search(r"(\S+)\.h5", result.message or "")
+            self.last_episode = match.group(1) if match else None
+            if pending["meta"] is not None:
+                self.add_episode_note(pending["meta"])
+            self.attach_step_log(pending["step_log"], result.message)
+            self.get_logger().info(f"Saved episode {self.last_episode}; it uploads to Hugging Face in the background.")
+            self.publish_state()
+        self.call_logger("save_recording", then=saved)
+        self.publish_state()
 
     def free_gb(self):
         return shutil.disk_usage(os.path.expanduser("~")).free / 1e9
@@ -317,7 +391,7 @@ class PolicyPlayerAgent(Node):
         if self.episode_meta is not None and self.free_gb() < self.min_free_gb:
             self.get_logger().error(
                 f"Deployment recording stopped early: under {self.min_free_gb:.0f} GB free. The policy keeps running.")
-            self.stop_episode_recording("disk almost full")  # step log keeps running, stays in policy_steps/
+            self.stop_episode_recording("disk almost full")  # saved right away; step log stays in policy_steps/
 
     def stop_episode_recording(self, reason, step_log=None):
         if not self.record_episodes or self.episode_meta is None:
@@ -327,9 +401,46 @@ class PolicyPlayerAgent(Node):
         self.episode_meta = None
 
         def saved(result):
+            match = re.search(r"(\S+)\.h5", result.message or "")
+            self.last_episode = match.group(1) if match else None
             self.add_episode_note(meta)
             self.attach_step_log(step_log, result.message)
         self.call_logger("stop_recording", then=lambda r: self.call_logger("save_recording", then=saved))
+
+    def discard_episode(self):
+        if not self.record_episodes:
+            self.get_logger().warn("Not recording (record:=false): nothing to discard.")
+            return
+        if self.running_policy:
+            self.running_policy = False
+            step_log = self.log_filename
+            self.episode_meta = None
+            self.stop_logging()
+            self.pending = {"kind": "run", "meta": None, "step_log": step_log}
+            self.get_logger().info("Policy stopped.")
+        if self.pending is not None or self.decision_needed():
+            pending, self.pending = self.pending, None
+            if pending["step_log"] and os.path.exists(pending["step_log"]):
+                os.remove(pending["step_log"])
+
+            def discarded(result):
+                self.get_logger().info("Recording discarded and deleted from disk.")
+                self.publish_state()
+            self.call_logger("discard_recording", then=discarded)
+            self.publish_state()
+            return
+        if self.last_episode is None:
+            self.get_logger().warn("No saved episode in this session to discard. Delete older ones on Hugging Face.")
+            return
+        stem, self.last_episode = self.last_episode, None
+        step_log = os.path.join(self.episode_dir, f"{stem}.policy_steps.hdf5")
+
+        def deleted(result):
+            if os.path.exists(step_log):
+                os.remove(step_log)
+            self.get_logger().info(f"Discarded episode {stem}: deleted locally, Hugging Face deletion queued.")
+            self.publish_state()
+        self.call_logger("delete_last_recording", then=deleted)
 
     def attach_step_log(self, step_log, save_message):
         """Move the closed step log next to its episode: <episode>.policy_steps.hdf5 (uploaded with it)."""
