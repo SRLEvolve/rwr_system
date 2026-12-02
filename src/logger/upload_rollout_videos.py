@@ -301,6 +301,8 @@ def run_worker(args, directory, cache):
         state['skipped'] = []
     write_json(state_path, state)
     api = HfApi()
+    # only an explicit --delete-after-upload deletes local data
+    delete_after = getattr(args, 'delete_after_upload', False) is True
     ready = False
     reconciled = False
     def progress(phase, episode=None):
@@ -322,7 +324,7 @@ def run_worker(args, directory, cache):
         failed = process_deletions(api, args.repo, directory, cache, state, state_path) or failed
         for source in sorted(directory.glob('*.h5')):
             done = source.name in state['uploaded'] and source.name in state['raw_uploaded']
-            if done and args.delete_after_upload and source.name not in state.get('deleted', []):
+            if done and delete_after and source.name not in state.get('deleted', []):
                 try:
                     failed = upload_notes(api, args.repo, directory, state, state_path) or failed
                     delete_uploaded_episode(api, args.repo, directory, cache, source, state, state_path)
@@ -371,7 +373,7 @@ def run_worker(args, directory, cache):
                     write_json(state_path, state)
                 LOG.info('Uploaded %s', remote)
                 failed = upload_notes(api, args.repo, directory, state, state_path) or failed
-                if args.delete_after_upload and source.exists():
+                if delete_after and source.exists():
                     delete_uploaded_episode(api, args.repo, directory, cache, source, state, state_path)
                 # A discard can arrive while upload_folder is committing.
                 failed = process_deletions(api, args.repo, directory, cache, state, state_path) or failed

@@ -157,6 +157,8 @@ class PolicyPlayerAgent(Node):
         # --- Observation subscribers + latest-value buffers (one per obs key) ---
         self.obs_values = {key: None for key in self.observations_cfg}
         self.obs_stamps = {key: None for key in self.observations_cfg}
+        self.obs_invalidation_gen = 0
+        self._last_obs_invalidation_gen = 0
         self.arm_observation_frames = {}
         self.obs_subs = {}
         for key, topic in self.observations_cfg.items():
@@ -520,6 +522,7 @@ class PolicyPlayerAgent(Node):
             with self.lock:
                 self.obs_values[key] = None
                 self.obs_stamps[key] = None
+                self.obs_invalidation_gen += 1
             self.get_logger().warn(
                 f"{key} frame {frame!r} differs from {self.arm_command_frame!r}",
                 throttle_duration_sec=2.0,
@@ -530,13 +533,28 @@ class PolicyPlayerAgent(Node):
             self.obs_stamps[key] = msg.header.stamp
             self.arm_observation_frames[key] = frame
 
+    def _invalidate_obs(self, key: str, reason: str):
+        with self.lock:
+            self.obs_values[key] = None
+            self.obs_stamps[key] = None
+            self.obs_invalidation_gen += 1
+        self.get_logger().warn(reason, throttle_duration_sec=2.0)
+
     def hand_obs_callback(self, msg: Float32MultiArray, key: str):
         """Callback to record the current joint state for a hand observation key."""
-        state = float32_multiarray_to_numpy(msg)
-        value = np.zeros(self.hand_qpos_dim)
-        value[:len(state)] = state
+        try:
+            state = float32_multiarray_to_numpy(msg)
+        except Exception as exc:
+            self._invalidate_obs(key, f"{key} malformed Float32MultiArray payload: {exc}")
+            return
+        if state.ndim != 1 or len(state) != self.hand_qpos_dim or not np.isfinite(state).all():
+            self._invalidate_obs(
+                key,
+                f"{key} expected {self.hand_qpos_dim} finite hand joints, got shape {state.shape}",
+            )
+            return
         with self.lock:
-            self.obs_values[key] = value
+            self.obs_values[key] = state.astype(np.float64, copy=True)
             self.obs_stamps[key] = self.get_clock().now().to_msg()
 
     def get_current_observations(self):
@@ -545,6 +563,7 @@ class PolicyPlayerAgent(Node):
         with self.lock:
             state_obs = dict(self.obs_values)
             stamp_dict = dict(self.obs_stamps)
+            self._last_obs_invalidation_gen = self.obs_invalidation_gen
         images = {key: value[0] for key, value in images_and_stamps.items()}
         stamp_dict.update({key: value[1] for key, value in images_and_stamps.items()})
         observations = {**images, **state_obs}
@@ -601,6 +620,7 @@ class PolicyPlayerAgent(Node):
             return
 
         obs_dict, stamp_dict = self.get_current_observations()
+        obs_gen = self._last_obs_invalidation_gen
         problems = self.observation_problems(stamp_dict)
         if obs_dict is None or problems:
             self.discard_actions(", ".join(problems) or "missing observation")
@@ -616,6 +636,16 @@ class PolicyPlayerAgent(Node):
         problems = self.observation_problems(stamp_dict)
         if problems:
             self.discard_actions(", ".join(problems))
+            return
+
+        # Drop in-flight output if any observation callback invalidated state during inference.
+        with self.lock:
+            invalidated = (
+                self.obs_invalidation_gen != obs_gen
+                or any(self.obs_values[k] is None for k in self.obs_values)
+            )
+        if invalidated:
+            self.discard_actions("observation invalidated during inference")
             return
 
         # Warn about the gap between action publications.
