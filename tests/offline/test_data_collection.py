@@ -19,6 +19,8 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float32MultiArray
 from std_srvs.srv import Trigger
+from rcl_interfaces.srv import SetParametersAtomically
+from rcl_interfaces.msg import Parameter, ParameterValue, ParameterType
 import yaml
 
 from faive_system.src.logger.logger_node import DemoLogger
@@ -154,11 +156,24 @@ def test_best_effort_images_survive_record_convert_sync_and_preview(tmp_path):
                 executor.spin_once(timeout_sec=0.005)
         assert logger.stop_recording_cb(Trigger.Request(), Trigger.Response()).success
         assert logger.save_recording_cb(Trigger.Request(), Trigger.Response()).success
+        note_client = publisher.create_client(SetParametersAtomically, '/demo_logger/add_note')
+        assert note_client.wait_for_service(timeout_sec=2)
+        note_future = note_client.call_async(SetParametersAtomically.Request(parameters=[
+            Parameter(name='note', value=ParameterValue(type=ParameterType.PARAMETER_STRING,
+                                                       string_value='Synthetic test — good grasp'))]))
+        executor.spin_until_future_complete(note_future, timeout_sec=5)
+        assert note_future.result().result.successful
+        notes = json.loads(logger.last_saved_episode.with_suffix('.notes.json').read_text())
+        assert notes['notes'][0]['text'] == 'Synthetic test — good grasp'
     finally:
         executor.shutdown()
         publisher.destroy_node()
         logger.destroy_node()
         rclpy.try_shutdown()
+    deadline = time.monotonic() + 30
+    while not list((tmp_path / "synthetic").glob("*.h5")):
+        assert time.monotonic() < deadline, "Background conversion did not finish"
+        time.sleep(.1)
     raw = next((tmp_path / "synthetic").glob("*.h5"))
     assert inspect(raw, ["oakd_front_view", "oakd_wrist_view"])["ok"]
     processed = tmp_path / "processed.h5"

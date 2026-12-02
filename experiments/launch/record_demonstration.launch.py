@@ -1,9 +1,11 @@
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, ExecuteProcess
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 import os
+from pathlib import Path
+from faive_system.experiments.dataset_labels import select_dataset_label
 from ament_index_python.packages import get_package_share_directory
 
 # Record imitation learning demonstrations: cameras, ORCA v2 hand + retargeter, Rokoko glove,
@@ -66,6 +68,10 @@ def spawn_hand_nodes(hand_chirality):
 
 
 def launch_setup(context, *args, **kwargs):
+    storage_base = str(Path(LaunchConfiguration('storage_base_path').perform(context)).expanduser().resolve())
+    dataset_name = select_dataset_label(
+        storage_base, LaunchConfiguration('dataset_name').perform(context),
+        prompt=LaunchConfiguration('prompt_dataset').perform(context).lower() == 'true')
     oakd_config = LaunchConfiguration("oakd_config").perform(context)
     zed_config = LaunchConfiguration("zed_config").perform(context)
     enable_hand_controller = LaunchConfiguration("enable_hand_controller").perform(context).lower() == "true"
@@ -121,8 +127,9 @@ def launch_setup(context, *args, **kwargs):
         parameters=[
             {
             "topics_and_types_path": LaunchConfiguration("logger_config"),
-            "storage_base_path": LaunchConfiguration("storage_base_path"),
-            "data_name": LaunchConfiguration("dataset_name")
+            "storage_base_path": storage_base,
+            "data_name": ParameterValue(dataset_name, value_type=str),
+            "hf_repo": LaunchConfiguration("hf_repo"),
             }
         ],
     )
@@ -150,8 +157,13 @@ def launch_setup(context, *args, **kwargs):
                 '--retargeter',
                 '--teleop_pause_and_resume',
                 '--teleop_back_to_init',
-                '--demo_logger'
-            ] + (['--right_hand'] if RIGHT_SIDE else []) + (['--left_hand'] if LEFT_SIDE else []),
+                '--demo_logger',
+                '--dataset_label', dataset_name,
+                '--dataset_directory', os.path.join(storage_base, dataset_name),
+                '--hf_repo', LaunchConfiguration('hf_repo').perform(context),
+            ] + ([] if LaunchConfiguration('hf_upload').perform(context).lower() == 'true' else ['--uploads_disabled']) \
+              + (['--simple_recording'] if LaunchConfiguration("simple_recording").perform(context).lower() == "true" else [])
+              + (['--right_hand'] if RIGHT_SIDE else []) + (['--left_hand'] if LEFT_SIDE else []),
             prefix='gnome-terminal  --' ,
             output='screen'
         )
@@ -159,7 +171,20 @@ def launch_setup(context, *args, **kwargs):
     hand_nodes = spawn_hand_nodes("right") if RIGHT_SIDE else []
     if not enable_hand_controller:
         hand_nodes = hand_nodes[1:]
-    return camera_nodes + hand_nodes + [rokoko_node, logger_node, arm_teleop_node] + (
+    upload_workers = []
+    if LaunchConfiguration("hf_upload").perform(context).lower() == "true":
+        from ament_index_python.packages import get_package_prefix
+        import sys
+        worker = os.path.join(get_package_prefix("logger"), "lib", "logger", "upload_rollout_videos.py")
+        directory = os.path.join(storage_base, dataset_name)
+        upload_workers.append(ExecuteProcess(
+            cmd=["nice", "-n", "10", sys.executable, worker, "--directory", directory,
+                 "--repo", LaunchConfiguration("hf_repo").perform(context),
+                 "--crf", LaunchConfiguration("hf_video_crf").perform(context)] +
+                (["--include-existing"] if LaunchConfiguration("hf_include_existing").perform(context).lower() == "true" else []),
+            output="screen",
+        ))
+    return camera_nodes + hand_nodes + [rokoko_node, logger_node, arm_teleop_node] + upload_workers + (
         [keyboard_ctrl] if enable_keyboard_runner else []
     )
 
@@ -172,8 +197,14 @@ def generate_launch_description():
         "logger_config": os.path.join(share, "cfgs", "logger", "datacollection_right.yaml"),
         "storage_base_path": "tmp",
         "dataset_name": "cube_sorting",
+        "prompt_dataset": "true",
         "enable_hand_controller": "true",
         "enable_keyboard_runner": "true",
+        "simple_recording": "true",
+        "hf_upload": "true",
+        "hf_repo": "RWR-EVOLVE/rollout-videos",
+        "hf_video_crf": "23",
+        "hf_include_existing": "true",
         # Teleop mapping for our station (upstream: "0.0" and ""): hand translation rotated 180 deg about
         # world z, wrist rotation change about world x and y (roll, pitch) inverted (measured 2026-11-18).
         "coil_yaw_deg": "180.0",

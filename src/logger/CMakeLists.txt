@@ -30,6 +30,8 @@ find_package(tf2_eigen REQUIRED)
 
 install(PROGRAMS
     logger_node.py
+    save_recordings.py
+    upload_rollout_videos.py
     bag2h5_converter.py
     syncronize_data.py
   DESTINATION lib/${PROJECT_NAME}

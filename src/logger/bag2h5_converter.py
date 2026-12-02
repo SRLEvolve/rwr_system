@@ -78,11 +78,13 @@ def convert_to_h5(input_bag_path: str, output_h5_path: str):
                 if msg.encoding in ['rgb8', 'bgr8']:
                     # For color images, save the raw image data array
                     cv_image = bridge.imgmsg_to_cv2(msg, desired_encoding='rgb8')
-                    h5_file[topic_name].create_dataset(f"{timestamp}", data=cv_image)
+                    h5_file[topic_name].create_dataset(f"{timestamp}", data=cv_image,
+                                                     compression='gzip', compression_opts=1)
                 elif msg.encoding == 'mono16':
                     # For depth images, save the depth data
                     cv_image = bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
-                    h5_file[topic_name].create_dataset(f"{timestamp}", data=cv_image)
+                    h5_file[topic_name].create_dataset(f"{timestamp}", data=cv_image,
+                                                     compression='gzip', compression_opts=1)
                 else:
                     print(f"Unsupported image encoding for topic '{topic_name}': {msg.encoding}")
             

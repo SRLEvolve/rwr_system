@@ -6,15 +6,18 @@ import rosbag2_py
 from std_msgs.msg import Float32MultiArray, String
 from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import Image
-from faive_system.src.logger.bag2h5_converter import convert_to_h5
+from faive_system.src.logger.save_recordings import SaveQueue
 from rclpy.serialization import serialize_message
 from pathlib import Path
 from datetime import datetime
 from std_srvs.srv import Trigger
+from rcl_interfaces.srv import SetParametersAtomically
+from rcl_interfaces.msg import ParameterType
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 import threading
 import importlib
 import yaml
+import json
 
 def _import_msg_class(type_name: str):
     """
@@ -38,6 +41,7 @@ class DemoLogger(Node):
         self.declare_parameter("topics_and_types_path", rclpy.Parameter.Type.STRING)
         self.declare_parameter("storage_base_path", rclpy.Parameter.Type.STRING)
         self.declare_parameter("data_name", rclpy.Parameter.Type.STRING)
+        self.declare_parameter("hf_repo", "RWR-EVOLVE/rollout-videos")
 
         self.topics_and_types_path = Path(self.get_parameter("topics_and_types_path").value)
         self.base_path = Path(self.get_parameter("storage_base_path").value)
@@ -59,6 +63,8 @@ class DemoLogger(Node):
         self.writer = None
         self.file_operation_lock = threading.Lock() # prevents "start_recording" and "stop_recording" from being called at the same time
         self.logger_state = "idle" # "recording" or "processing"
+        self.last_saved_episode = None
+        self.save_failed = False
         
         # Ensure the base directory exists
         if not self.base_path.exists():
@@ -79,6 +85,11 @@ class DemoLogger(Node):
         else:
             self.get_logger().info(f"Directory '{self.task_folder}' already exists.")
 
+        self.save_queue = SaveQueue(self.task_folder.resolve())
+        self._save_status_seen = {}
+        self.save_status_timer = self.create_timer(2.0, self.poll_save_queue)
+        self.poll_save_queue()
+
 
         self.move2init_service = self.create_service(
             Trigger, 
@@ -95,8 +106,39 @@ class DemoLogger(Node):
             f"/demo_logger/save_recording",  # service name
             self.save_recording_cb
         )
+        self.discard_service = self.create_service(
+            Trigger, "/demo_logger/discard_recording", self.discard_recording_cb
+        )
+        self.delete_last_service = self.create_service(
+            Trigger, "/demo_logger/delete_last_recording", self.delete_last_recording_cb
+        )
+        self.note_service = self.create_service(
+            SetParametersAtomically, '/demo_logger/add_note', self.add_note_cb)
+
+    def add_note_cb(self, request, response):
+        response.result.successful = False
+        if self.logger_state != 'idle' or self.task_folder_bag.exists():
+            response.result.reason = 'Stop and queue the active recording before adding a note.'
+            return response
+        if self.last_saved_episode is None:
+            response.result.reason = 'No episode saved or queued in this session yet.'
+            return response
+        if len(request.parameters) != 1 or request.parameters[0].name != 'note' or request.parameters[0].value.type != ParameterType.PARAMETER_STRING:
+            response.result.reason = 'Expected one string parameter named note.'
+            return response
+        try:
+            path = self.save_queue.add_note(self.last_saved_episode, request.parameters[0].value.string_value)
+            response.result.successful = True
+            response.result.reason = f'Note saved for {self.last_saved_episode.name}; HF sync is automatic ({path.name}).'
+        except (OSError, ValueError) as exc:
+            response.result.reason = f'Note not saved: {exc}'
+        return response
 
     def start_recording_cb(self, request, response): 
+        if self.save_failed:
+            response.success = False
+            response.message = "Previous save failed. Retry saving or explicitly discard it first."
+            return response
         if self.logger_state == "recording":
             self.get_logger().warn("Already recording. Please stop the current recording first.")
             response.success = False
@@ -106,10 +148,18 @@ class DemoLogger(Node):
             response.success = False
             return response
         
-        self.delete_recording(self.task_folder_bag)
-        response.success = True
+        if self.task_folder_bag.exists():
+            response.success = False
+            response.message = "An unsaved raw recording exists. Save or discard it before starting another."
+            return response
         # folder inside the task folder
-        self.start_recording(self.task_folder_bag)
+        try:
+            self.start_recording(self.task_folder_bag)
+            response.success = self.logger_state == "recording"
+        except Exception as exc:
+            self.stop_recording()
+            response.success = False
+            response.message = f"Could not start recording: {exc}"
         return response
 
     def stop_recording_cb(self, request, response): 
@@ -133,21 +183,82 @@ class DemoLogger(Node):
             response.success = False
             return response
         
-        self.logger_state = "processing"
+        try:
+            with self.file_operation_lock:
+                h5_filepath = self.save_queue.enqueue(self.task_folder_bag)
+            self.last_saved_episode = h5_filepath  # latest accepted save, even while queued
+            self.save_failed = False
+            response.success = True
+            response.message = f"Queued {h5_filepath.name} for background saving. Ready for the next recording."
+            self.get_logger().info(response.message)
+        except Exception as exc:
+            self.save_failed = True
+            response.success = False
+            response.message = f"Save failed; raw recording preserved at {self.task_folder_bag}: {exc}"
+            self.get_logger().error(response.message)
+        finally:
+            self.logger_state = "idle"
+        if response.success:
+            self.poll_save_queue()
+        return response
 
-        # Generate a unique name based on the current date and time
-        h5_filename = datetime.now().strftime("%Y%m%d_%H%M%S") + ".h5"
-        h5_filepath = self.task_folder / h5_filename
-        self.get_logger().info(f"Recording saved as '{h5_filename}' in folder '{self.task_folder}'")
-        
-        # Convert to HDF5 and delete the bag file afterward
-        with self.file_operation_lock:
-            convert_to_h5(input_bag_path=str(self.task_folder_bag), output_h5_path=str(h5_filepath))
-        self.get_logger().info(f"Recording converted to HDF5: {h5_filepath}")
-        self.delete_recording(self.task_folder_bag)
+    def poll_save_queue(self):
+        try:
+            if any(p.is_dir() for p in self.save_queue.root.iterdir()):
+                self.save_queue.start_worker()
+            for path in self.save_queue.root.glob('*.json'):
+                text = path.read_text()
+                if self._save_status_seen.get(path.name) == text:
+                    continue
+                self._save_status_seen[path.name] = text
+                status = json.loads(text)
+                message = f"Background save {path.stem}: {status['state']} — {status['message']}"
+                if status['state'] == 'failed':
+                    self.get_logger().error(message)
+                else:
+                    self.get_logger().info(message)
+        except Exception as exc:
+            self.get_logger().error(f"Background save worker unavailable; queued bags are retained: {exc}")
+
+    def discard_recording_cb(self, request, response):
+        if self.logger_state == "processing":
+            response.success = False
+            response.message = "Wait for saving to finish."
+            return response
+        if self.logger_state == "recording":
+            self.stop_recording()
+        try:
+            self.delete_recording(self.task_folder_bag)
+            self.save_failed = False
+            response.success = True
+            response.message = "Current recording discarded."
+        except OSError as exc:
+            response.success = False
+            response.message = str(exc)
+        return response
+
+    def delete_last_recording_cb(self, request, response):
+        if self.logger_state != "idle":
+            response.success = False
+            response.message = "Stop recording and wait for saving before deleting."
+            return response
+        path = self.last_saved_episode
+        if path is None:
+            response.success = False
+            response.message = "No last saved episode to delete in this logger session."
+            return response
+        try:
+            repo = self.get_parameter("hf_repo").value
+            self.save_queue.discard(path, repo)
+        except OSError as exc:
+            response.success = False
+            response.message = f"Could not delete {path}: {exc}"
+            return response
+        self.last_saved_episode = None
         response.success = True
-        
-        self.logger_state = "idle"
+        response.message = (f"Deleted/cancelled {path}. Hugging Face deletion queued for {repo}; "
+                            "the upload worker will confirm completion or retry. Waiting for a new recording.")
+        self.get_logger().info(response.message)
         return response
 
 
@@ -156,6 +267,7 @@ class DemoLogger(Node):
             self.get_logger().error("No topics specified to record. Check the configuration file.")
             return
         
+        self.subscribers = []
         with self.file_operation_lock:
             self.logger_state = "recording"
             # Set up rosbag2 writer

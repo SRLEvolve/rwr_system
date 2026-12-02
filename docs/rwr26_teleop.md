@@ -173,6 +173,56 @@ placement, operator and successful/failed episode labels.
 
 ## Offline verification
 
+### Restart the station arm without closing teleop
+
+The teleop-only keyboard runner and the default recording controls
+(`--simple_recording`) accept **r** to restart the right Franka controller using
+the station workspace's `restart_arm.sh`. During the initial move-to-init prompt,
+type `r` and Enter; afterward, `r` is a single-key action.
+
+The runner pauses arm and hand commands, stops and saves any active recording,
+and locks arm command publication before restarting. A failed save cancels the
+restart: use `s` to retry saving or `d` to discard, then press `r` again. The
+lock removes the teleop command publisher. The script checks the ROS lock and
+requires zero remaining arm command publishers, without relying on DDS node
+names. Unlocking recreates the publisher and leaves teleop paused. The script's
+SSH and FCI checks still apply. This shortcut is right-arm-only and excludes
+policy inference.
+
+After success, teleop stays paused. **Enter** recalibrates from fresh arm and
+glove feedback and resumes; **s** starts a new recording. On failure, commands
+stay locked: address the reported Desk/FCI/SSH error and press **r** again.
+There is no automatic move to the initial pose or automatic resume.
+
+Relaunch an already-running teleop/recording session once after installing this
+change so both the arm node and keyboard runner load the new interlock services.
+Subsequent controller restarts do not require closing teleop. The legacy
+multi-prompt recording flow (`simple_recording:=false`) retains its old controls.
+
+### Saved arm home pose
+
+In the teleop-only and default simple-recording keyboard controls, **h** moves
+the arm to its saved home pose and **H** saves the current measured arm pose as
+the new home without moving. Both actions pause arm/hand teleop and save any
+active recording first; a failed save cancels the action. Home is persisted in
+`~/.config/rwr/arm_home_right.json` (or `arm_home_left.json` for the other side).
+It contains Cartesian position and quaternion orientation, not hand joint targets.
+
+Home motion uses a straight Cartesian path with smooth endpoint easing and
+angular interpolation, bounded to 5 cm/s and 0.3 rad/s. Keep the path clear;
+this is not collision-aware path planning. Stale feedback or excessive tracking
+error stops the trajectory. Enter during homing cancels it; Enter after it ends
+recalibrates and resumes teleop. Homing leaves teleop paused and does not restart
+recording. The restart interlock also cancels and blocks home motion.
+
+The services are `/franka_teleop/right/home` and
+`/franka_teleop/right/save_home`, both `std_srvs/srv/Trigger`; callers must pause
+teleop first. The existing move-to-init startup prompt still refers to the old
+fixed initial pose: choose `n` to enter the keyboard controls without that move.
+Relaunch the teleop session once after installing the home controls.
+
+### Tests
+
 No robot or glove driver is started by these tests. Use a separate local ROS
 domain; the settings below apply only inside the test command:
 
