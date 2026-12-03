@@ -185,7 +185,9 @@ How the app works:
    uses the teleop's saved home (`~/.config/rwr/arm_home_right.json`, Shift+H in the teleop; `--home-file`) and
    moves there before the first rollout too. The arm moves in a straight line at about 5 cm/s (the node's
    `init_arm`, live only), then the gap starts. If the arm gets no closer for 5 s (blocked), the eval stops. The hand
-   is not moved. Space/Esc also stops the return.
+   carries the cube home; once the arm is there, the hand opens to its pose at the eval start (taken as open) and
+   the cube drops there, then the gap starts. If the return aborts, the hand stays closed. Space/Esc also stops the
+   return.
 
 ## Where things end up (for checking and debugging)
 

@@ -90,6 +90,9 @@ class PolicyPlayerAgent(Node):
         self.allow_arm_init = self.get_parameter("allow_arm_init").value and not self.preview
         arm_init_pose = self.get_parameter("arm_init_pose").value
         self.arm_init_target = None
+        self.hand_open_pose = None        # hand joints when the arm home was set (lab eval start: hand open)
+        self.arm_init_release = False     # init_arm_release: open the hand (hand_open_pose) once the arm is there
+        self.arm_init_release_t0 = None
         if self.allow_arm_init and arm_init_pose:
             target = np.asarray(yaml.safe_load(arm_init_pose), dtype=np.float64)
             if target.shape != (7,) or not np.isfinite(target).all() or not np.isclose(
@@ -283,6 +286,8 @@ class PolicyPlayerAgent(Node):
             self.get_logger().info("Policy state reset.")
         elif command == "init_arm":
             self.start_arm_init()
+        elif command == "init_arm_release":     # lab eval: carry the cube home, then open the hand there
+            self.start_arm_init(release=True)
         elif command == "arm_home_here":
             self.set_arm_home_here()
         elif command.startswith("arm_home_pose:"):
@@ -572,7 +577,7 @@ class PolicyPlayerAgent(Node):
             self.log_file.close()
             print(f"HDF5 file {self.log_filename} closed.")
 
-    def start_arm_init(self):
+    def start_arm_init(self, release=False):
         if not self.allow_arm_init or self.running_policy or self.arm_init_deadline is not None:
             self.get_logger().warn("init_arm requires live mode, allow_arm_init, and an idle policy.")
             return
@@ -594,6 +599,10 @@ class PolicyPlayerAgent(Node):
         self.arm_init_stale_since = None
         self.arm_init_best = None
         self.arm_init_progress_at = None
+        self.arm_init_release = release and self.hand_open_pose is not None and "actions_hand" in self.control_pubs
+        self.arm_init_release_t0 = None
+        if release and not self.arm_init_release:
+            self.get_logger().warn("init_arm_release: no hand pose remembered or no hand output: the hand won't open.")
         self.arm_init_deadline = time.monotonic() + 90.0
         self.get_logger().info("Arm initialization started.")
         self.publish_state()
@@ -616,9 +625,23 @@ class PolicyPlayerAgent(Node):
             self.get_logger().warn("arm_home_here: right-arm feedback is missing, stale, or in a different frame.")
             return
         self.arm_init_target = np.array(current, dtype=np.float64)
+        self.remember_hand_open_pose()
         self.arm_init_failed = False
         self.get_logger().info(f"Arm home set to the current pose {np.round(self.arm_init_target, 4).tolist()}.")
         self.publish_state()
+
+    def remember_hand_open_pose(self):
+        """The hand joints now (the lab eval sets the home before rollout 1, with the hand open) = where
+        init_arm_release opens the hand to."""
+        with self.lock:
+            hand = self.obs_values.get("qpos_hand")
+            stamp = self.obs_stamps.get("qpos_hand")
+        if hand is None or not np.isfinite(hand).all() or self.observation_problems({"qpos_hand": stamp}):
+            self.get_logger().warn("No fresh hand state: the hand will not be opened at the arm home.")
+            self.hand_open_pose = None
+        else:
+            self.hand_open_pose = np.array(hand, dtype=np.float32)
+            self.get_logger().info(f"Hand open pose for the arm return: {np.round(self.hand_open_pose, 2).tolist()}")
 
     def set_arm_home_pose(self, text):
         """init_arm target from the command: {"pose": [x, y, z, qx, qy, qz, qw], "frame": <arm command frame>}
@@ -642,6 +665,7 @@ class PolicyPlayerAgent(Node):
             self.get_logger().error(f"arm_home_pose refused: {e}")
             return
         self.arm_init_target = pose
+        self.remember_hand_open_pose()
         self.arm_init_failed = False
         self.get_logger().info(f"Arm home set to {np.round(pose, 4).tolist()} ({frame}).")
         self.publish_state()
@@ -662,6 +686,7 @@ class PolicyPlayerAgent(Node):
     ARM_INIT_DONE_M, ARM_INIT_DONE_RAD = 0.05, np.deg2rad(20.0)  # arrived: command at target, arm settled within this
     ARM_INIT_NO_PROGRESS_S = 5.0
     ARM_INIT_STALE_S = 1.5                                      # feedback may lag this long (pause) before aborting
+    ARM_INIT_HAND_OPEN_S, ARM_INIT_DROP_WAIT_S = 1.0, 1.5       # init_arm_release: open over 1 s, then wait
 
     def run_arm_init(self):
         now = time.monotonic()
@@ -686,6 +711,21 @@ class PolicyPlayerAgent(Node):
                 self.abort_arm_init(f"right-arm feedback stale for over {self.ARM_INIT_STALE_S:g} s")
             return
         self.arm_init_stale_since = None
+
+        if self.arm_init_release_t0 is not None:     # at home: open the hand, wait for the cube to drop
+            t = now - self.arm_init_release_t0
+            start = self.arm_init_hand_from if self.arm_init_hand_from is not None else self.hand_open_pose
+            a = min(1.0, t / self.ARM_INIT_HAND_OPEN_S)
+            hand_cmd = ((1 - a) * start + a * self.hand_open_pose).astype(np.float32)
+            stamp_msg = self.get_clock().now().to_msg()
+            self.control_pubs["actions_arm"].publish(self.pose_message(self.arm_init_cmd, stamp_msg))
+            self.control_pubs["actions_hand"].publish(numpy_to_float32_multiarray(hand_cmd))
+            if t >= self.ARM_INIT_HAND_OPEN_S + self.ARM_INIT_DROP_WAIT_S:
+                self.arm_init_deadline = None
+                self.arm_init_release_t0 = None
+                self.get_logger().info("Hand opened at the arm home (cube dropped). Ready for start.")
+                self.publish_state()
+            return
 
         def gap(a, b):
             return (np.linalg.norm(a[:3] - b[:3]),
@@ -727,8 +767,17 @@ class PolicyPlayerAgent(Node):
             if self.arm_init_settled_at is None:
                 self.arm_init_settled_at = now
             elif now - self.arm_init_settled_at >= 0.5:
-                self.arm_init_deadline = None
                 off = f"{to_go_m * 100:.1f} cm, {np.degrees(to_go_rad):.1f} deg off"
+                if self.arm_init_release:
+                    self.arm_init_release = False
+                    self.arm_init_release_t0 = now
+                    with self.lock:
+                        hand_now = self.obs_values.get("qpos_hand")
+                    self.arm_init_hand_from = None if hand_now is None else np.array(hand_now, dtype=np.float32)
+                    self.get_logger().info(f"Arm at home ({off}): opening the hand.")
+                    self.control_pubs["actions_arm"].publish(self.pose_message(cmd, self.get_clock().now().to_msg()))
+                    return
+                self.arm_init_deadline = None
                 if to_go_m <= self.ARM_INIT_DONE_M and to_go_rad <= self.ARM_INIT_DONE_RAD:
                     self.get_logger().info(f"Arm reached init pose ({off}). Ready for start.")
                 else:

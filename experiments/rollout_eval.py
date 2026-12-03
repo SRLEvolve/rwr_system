@@ -31,7 +31,8 @@ Optional arm return (h on the policy list cycles it, --eval-return sets the defa
   start: the arm pose when the eval starts is remembered; before every later rollout the arm moves back there.
   saved: the teleop's saved home (~/.config/rwr/arm_home_<side>.json, shift+H in the teleop); the arm moves there
          before the first rollout too.
-The motion is the node's init_arm (straight line, ~5 cm/s). The gap starts once the arm is there.
+The motion is the node's init_arm (straight line, ~5 cm/s). At the home the hand opens to its pose at the eval
+start (drops the cube), then the gap starts.
 """
 import argparse
 import json
@@ -337,7 +338,7 @@ class MockBridge:
                 s["arm_home"] = [0.4, 0.0, 0.3, 0.0, 0.0, 0.0, 1.0]
             elif command.startswith("arm_home_pose:") and s["state"] == "idle":
                 s["arm_home"] = [round(v, 4) for v in json.loads(command.split(":", 1)[1])["pose"]]
-            elif command == "init_arm" and s["state"] == "idle" and s.get("arm_home"):
+            elif command in ("init_arm", "init_arm_release") and s["state"] == "idle" and s.get("arm_home"):
                 s["arm_init"] = "moving"
                 threading.Timer(self.load_s, lambda: self._state.update(arm_init=None)).start()
             if command == "stop" and s.get("arm_init") == "moving":
@@ -980,7 +981,7 @@ class RunScreen(Screen):
                 self.bridge.send("arm_home_pose:" + json.dumps(
                     {"pose": list(want), "frame": self.session.settings.home_frame}))
         elif phase == "go":
-            self.bridge.send("init_arm")
+            self.bridge.send("init_arm_release")     # carry the cube home, open the hand there
             self.home_phase, self.home_deadline = "moving", now + 5.0
             self.saw_moving = False
         elif phase == "moving":
