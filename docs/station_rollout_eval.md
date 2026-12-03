@@ -180,6 +180,8 @@ How the app works:
    dialog, e-stop confirmation or labelling. It uses the last settings (colour, task, hand, preview) and saves every
    rollout with outcome `unlabeled`, to score later. The Franka check still applies. **Space** or **Esc** stops the
    running rollout (it is kept) and aborts the rest; Enter then continues by hand.
+   Shift+E also works on the rollout screen: it restarts the launch and runs a fresh lab eval of the same policy
+   with that session's settings (colour, preview, hand, task). `h` there switches the arm return too.
    **Arm return (optional, `h` on the policy list cycles off / start / saved, or `--eval-return start|saved`):**
    `start` remembers the arm pose when the eval starts and moves back there before every later rollout. `saved`
    uses the teleop's saved home (`~/.config/rwr/arm_home_right.json`, Shift+H in the teleop; `--home-file`) and

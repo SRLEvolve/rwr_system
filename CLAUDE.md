@@ -11,6 +11,10 @@ Setting up or running policy rollout evaluation (`experiments/rollout_eval.py`):
   (`--eval-rollouts`, `--eval-duration`, `--eval-gap`). There is no setup dialog, no e-stop confirmation and no labels.
   Each rollout is saved with outcome `unlabeled` and `eval_mode: lab_6x30s`, to score later. Space/Esc keeps the
   running rollout and aborts the rest. The Franka check still applies.
+- **Shift+E on the rollout screen** (RunScreen) does `app.end_session(then=start_session(...))`. That restarts the
+  launch, so the eval gets its own session log and `allow_arm_init`. It uses the current session's settings,
+  including a colour changed with `c`. It is refused while a rollout, save, arm move or lab eval is in progress.
+  `app.lab_eval_settings()` and `app.cycle_eval_return()` are shared with the policy list.
 - **Arm return:** `h` on the list cycles off / `start` / `saved` (`--eval-return`). `start` is the pose when the eval
   starts. `saved` is the teleop's Shift+H home in `~/.config/rwr/arm_home_right.json` (`--home-file`); the arm also
   goes there before rollout 1. The launch then gets `allow_arm_init:=true`. It is live only.

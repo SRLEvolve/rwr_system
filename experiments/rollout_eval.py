@@ -726,18 +726,7 @@ class PolicyScreen(Screen):
             f"{'PREVIEW' if self.app.defaults.preview else 'LIVE'}  ·  arm return between rollouts (h): {ret}")
 
     def action_toggle_return(self):
-        modes = ["off", "start", "saved"]
-        self.app.eval_return = modes[(modes.index(self.app.eval_return) + 1) % 3]
-        if self.app.eval_return == "saved":
-            try:
-                pose, frame = load_saved_home(self.app.opts.home_file)
-                self.notify(f"Lab eval: arm goes to the saved home {[round(v, 3) for v in pose[:3]]} ({frame}) "
-                            "before each rollout", markup=False)
-            except Exception as e:
-                self.notify(f"No usable saved home ({e}): return off", severity="warning", markup=False, timeout=10)
-                self.app.eval_return = "off"
-        else:
-            self.notify(f"Lab eval arm return: {self.app.eval_return}")
+        self.app.cycle_eval_return()
         self._hint()
 
     def action_refresh(self):
@@ -795,19 +784,8 @@ class PolicyScreen(Screen):
         """One keypress: the lab protocol (6 x 30 s) with the last settings, no dialogs, no labels."""
         if not self.policies:
             return
-        o, d = self.app.opts, self.app.defaults
-        s = Settings(**{**d.__dict__, "rollouts": o.eval_rollouts, "max_duration_s": o.eval_duration,
-                        "auto": True, "gap_s": o.eval_gap, "return_home": self.app.eval_return})
-        if s.return_home == "saved":
-            try:
-                s.home_pose, s.home_frame = load_saved_home(o.home_file)
-            except Exception as e:
-                self.notify(f"Saved home unusable ({e}): lab eval not started", severity="error", markup=False,
-                            timeout=10)
-                return
-        if not s.preview and not (f := self.app.bridge.franka())[0]:
-            self.notify(f"Franka check failed, lab eval not started: {f[1]}", severity="error", markup=False,
-                        timeout=10)
+        s = self.app.lab_eval_settings(self.app.defaults)
+        if s is None:
             return
         self._with_local(self.policies[self.query_one(DataTable).cursor_row],
                          lambda policy: self.app.start_session(policy, s, remember=False))
@@ -843,6 +821,8 @@ class RunScreen(Screen):
         Binding("i", "init_arm", "init arm"),
         Binding("plus", "more", "+5 rollouts"),
         Binding("b", "back", "back to policies"),
+        Binding("E", "lab_eval", "new lab eval (shift+E)"),
+        Binding("h", "toggle_return", "eval: arm return"),
     ]
 
     def __init__(self, session: Session, launch: Launch, bridge):
@@ -1054,7 +1034,8 @@ class RunScreen(Screen):
             f"cube colour [b]{col}[/b]{col_flag}   (c = change)\n"
             f"rollout [b]{min(n_done + 1, target)}[/b] of {target}   (counted {n_done}, "
             f"discarded {len(s.records) - n_done})\nreached: {rates}{rec_flag}\n"
-            f"node: {detail}\nlog: {s.path.name}")
+            f"node: {detail}\nlog: {s.path.name}\n"
+            f"shift+E = new lab eval  ·  arm return (h): {self.app.eval_return}")
 
     # ----- actions
     def action_start(self):
@@ -1178,6 +1159,26 @@ class RunScreen(Screen):
         self.session.settings.rollouts += 5
         self.notify(f"Target is now {self.session.settings.rollouts} rollouts")
 
+    def action_toggle_return(self):
+        self.app.cycle_eval_return()
+
+    def action_lab_eval(self):
+        """Shift+E here: a fresh lab eval of this policy with this session's settings (colour, preview, hand,
+        task). The launch restarts, so the eval gets its own session log and launch arguments."""
+        s = self.session.settings
+        if self.started_at is not None or self.labeling or self.awaiting_save is not None \
+                or self.home_phase is not None or (s.auto and len(self.session.counted) < s.rollouts):
+            self.notify("A rollout or lab eval is in progress: stop it (space) first.", severity="warning")
+            return
+        if self.last_state.get("state") == "pending" and self.launch.alive:
+            self.notify("A recording waits for save/discard.", severity="warning")
+            return
+        new = self.app.lab_eval_settings(s)
+        if new is not None:
+            policy = self.session.policy
+            self.notify("Restarting the launch for a new lab eval…")
+            self.app.end_session(then=lambda: self.app.start_session(policy, new, remember=False))
+
     def action_back(self):
         if self.started_at is not None or self.labeling or self.awaiting_save is not None:
             self.notify("Finish the current rollout first.", severity="warning")
@@ -1222,13 +1223,47 @@ class RolloutEvalApp(App):
         self.launch.start()
         self.push_screen(RunScreen(self.session, self.launch, self.bridge))
 
-    def end_session(self):
+    def cycle_eval_return(self):
+        modes = ["off", "start", "saved"]
+        self.eval_return = modes[(modes.index(self.eval_return) + 1) % 3]
+        if self.eval_return == "saved":
+            try:
+                pose, frame = load_saved_home(self.opts.home_file)
+                self.notify(f"Lab eval: arm goes to the saved home {[round(v, 3) for v in pose[:3]]} ({frame}) "
+                            "before each rollout", markup=False)
+            except Exception as e:
+                self.notify(f"No usable saved home ({e}): return off", severity="warning", markup=False, timeout=10)
+                self.eval_return = "off"
+        else:
+            self.notify(f"Lab eval arm return: {self.eval_return}")
+
+    def lab_eval_settings(self, base):
+        """Settings for a lab eval (6 x 30 s, no labels) on top of base, or None (operator told why)."""
+        o = self.opts
+        s = Settings(**{**base.__dict__, "rollouts": o.eval_rollouts, "max_duration_s": o.eval_duration,
+                        "auto": True, "gap_s": o.eval_gap, "return_home": self.eval_return,
+                        "home_pose": None, "home_frame": ""})
+        if s.return_home == "saved":
+            try:
+                s.home_pose, s.home_frame = load_saved_home(o.home_file)
+            except Exception as e:
+                self.notify(f"Saved home unusable ({e}): lab eval not started", severity="error", markup=False,
+                            timeout=10)
+                return None
+        if not s.preview and not (f := self.bridge.franka())[0]:
+            self.notify(f"Franka check failed, lab eval not started: {f[1]}", severity="error", markup=False,
+                        timeout=10)
+            return None
+        return s
+
+    def end_session(self, then=None):
+        """Stop the launch, back to the policy list; then() afterwards (e.g. start the next session)."""
         self.notify("Stopping the launch…")
         launch, session, self.launch, self.session = self.launch, self.session, None, None
 
         def stop():
             launch.stop()
-            self.call_from_thread(self._after_stop)
+            self.call_from_thread(self._after_stop, then)
             self.upload_eval(session)
         threading.Thread(target=stop, daemon=True).start()
 
@@ -1246,10 +1281,12 @@ class RolloutEvalApp(App):
         except RuntimeError:   # app already closed
             print(msg, flush=True)
 
-    def _after_stop(self):
+    def _after_stop(self, then=None):
         self.sub_title = ""
         self.pop_screen()
         self.screen.action_refresh()
+        if then is not None:
+            then()
 
     async def action_quit(self):
         if self.launch is not None:
