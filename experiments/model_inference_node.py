@@ -283,6 +283,8 @@ class PolicyPlayerAgent(Node):
             self.get_logger().info("Policy state reset.")
         elif command == "init_arm":
             self.start_arm_init()
+        elif command == "arm_home_here":
+            self.set_arm_home_here()
         elif command.startswith("colour"):
             colour = command[len("colour"):].strip(" :=")
             if self.running_policy:
@@ -373,6 +375,9 @@ class PolicyPlayerAgent(Node):
         self.state_pub.publish(ROSString(data=json.dumps({
             "state": state, "detail": detail, "recording": bool(self.record_episodes),
             "last_saved": self.last_episode, "colour": self.cube_colour,
+            # arm return (init_arm): moving / failed / None; arm_home = the target pose, if any
+            "arm_init": "moving" if self.arm_init_deadline is not None else "failed" if self.arm_init_failed else None,
+            "arm_home": None if self.arm_init_target is None else [round(float(v), 4) for v in self.arm_init_target],
             "policy_kind": "t2wm" if hasattr(self.policy, "describe") else "rwr_il"})))
 
     def decision_needed(self):
@@ -584,11 +589,35 @@ class PolicyPlayerAgent(Node):
         self.arm_init_settled_at = None
         self.arm_init_deadline = time.monotonic() + 90.0
         self.get_logger().info("Arm initialization started.")
+        self.publish_state()
+
+    def set_arm_home_here(self):
+        """Use the arm's current measured pose as the init_arm target (lab eval: return here between rollouts)."""
+        if not self.allow_arm_init or self.running_policy or self.arm_init_deadline is not None:
+            self.get_logger().warn("arm_home_here requires live mode, allow_arm_init, and an idle policy.")
+            return
+        with self.lock:
+            current = self.obs_values.get("qpos_arm")
+            stamp = self.obs_stamps.get("qpos_arm")
+            frame = self.arm_observation_frames.get("qpos_arm")
+        if (
+            current is None or not np.isfinite(current).all()
+            or not np.isclose(np.linalg.norm(current[3:]), 1.0, atol=0.001)
+            or self.observation_problems({"qpos_arm": stamp})
+            or not self.arm_command_frame or frame != self.arm_command_frame
+        ):
+            self.get_logger().warn("arm_home_here: right-arm feedback is missing, stale, or in a different frame.")
+            return
+        self.arm_init_target = np.array(current, dtype=np.float64)
+        self.arm_init_failed = False
+        self.get_logger().info(f"Arm home set to the current pose {np.round(self.arm_init_target, 4).tolist()}.")
+        self.publish_state()
 
     def abort_arm_init(self, reason):
         self.arm_init_deadline = None
         self.arm_init_failed = True
         self.get_logger().error(f"Arm initialization stopped: {reason}.")
+        self.publish_state()
 
     def run_arm_init(self):
         now = time.monotonic()
@@ -620,6 +649,7 @@ class PolicyPlayerAgent(Node):
             elif now - self.arm_init_settled_at >= 0.3:
                 self.arm_init_deadline = None
                 self.get_logger().info("Arm reached init pose. Ready for start.")
+                self.publish_state()
             return
 
         self.arm_init_settled_at = None
