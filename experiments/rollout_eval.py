@@ -27,9 +27,11 @@ Lab eval (shift+E on the policy list): one keypress runs the lab protocol for th
 of 30 s back to back (--eval-rollouts, --eval-duration, --eval-gap s between them). Nothing is asked: there is no
 setup dialog and no labelling, every rollout is saved with outcome "unlabeled" (score them later). It uses the last
 settings (colour, task, hand, preview). space / esc stops the running rollout and aborts the rest of the eval.
-Optional return (h on the policy list toggles it, --eval-return sets the default): the arm pose when the eval starts
-is remembered, and before every rollout after the first the arm moves back there (the node's init_arm: slow steps,
-live only; the hand is not moved). The gap starts once the arm is back.
+Optional arm return (h on the policy list cycles it, --eval-return sets the default; live only, the hand is not moved):
+  start: the arm pose when the eval starts is remembered; before every later rollout the arm moves back there.
+  saved: the teleop's saved home (~/.config/rwr/arm_home_<side>.json, shift+H in the teleop); the arm moves there
+         before the first rollout too.
+The motion is the node's init_arm (straight line, ~5 cm/s). The gap starts once the arm is there.
 """
 import argparse
 import json
@@ -141,6 +143,16 @@ def hf_upload_eval(repo, session):
     HfApi().upload_file(path_or_fileobj=str(session.path), repo_id=repo, repo_type="dataset",
                         path_in_repo=f"{session.policy.dataset}/{session.path.name}",
                         commit_message=f"Rollout eval {session.policy.name}: {session.path.name}")
+
+
+def load_saved_home(path):
+    """([x, y, z, qx, qy, qz, qw], frame) from the teleop's saved home json (position, quaternion_xyzw, frame_id)."""
+    d = json.loads(Path(path).expanduser().read_text())
+    pos, quat = [float(v) for v in d["position"]], [float(v) for v in d["quaternion_xyzw"]]
+    n = sum(v * v for v in quat) ** 0.5
+    if len(pos) != 3 or len(quat) != 4 or n < 1e-6:
+        raise ValueError(f"bad pose in {path}")
+    return pos + [v / n for v in quat], str(d.get("frame_id", "world")).lower()
 
 
 def dataset_name(run, ckpt):
@@ -323,6 +335,8 @@ class MockBridge:
                 s["colour"] = command.split(":", 1)[1]
             elif command == "arm_home_here" and s["state"] == "idle":
                 s["arm_home"] = [0.4, 0.0, 0.3, 0.0, 0.0, 0.0, 1.0]
+            elif command.startswith("arm_home_pose:") and s["state"] == "idle":
+                s["arm_home"] = [round(v, 4) for v in json.loads(command.split(":", 1)[1])["pose"]]
             elif command == "init_arm" and s["state"] == "idle" and s.get("arm_home"):
                 s["arm_init"] = "moving"
                 threading.Timer(self.load_s, lambda: self._state.update(arm_init=None)).start()
@@ -410,7 +424,9 @@ class Settings:
     colour: str = "red"
     auto: bool = False       # lab eval: start rollouts back to back, save each one unlabeled
     gap_s: float = 0.0       # lab eval: pause between rollouts
-    return_home: bool = False   # lab eval: move the arm back to its pose at the eval start before each rollout
+    return_home: str = "off"    # lab eval arm return: off / start (pose at the eval start) / saved (teleop home)
+    home_pose: list = None      # return_home == "saved": [x, y, z, qx, qy, qz, qw]
+    home_frame: str = ""
 
 
 UNLABELED = "unlabeled"   # outcome of lab-eval rollouts (scored later)
@@ -449,7 +465,7 @@ class Session:
                 f"preview:={'true' if s.preview else 'false'}", "enable_policy_runner:=false",
                 f"enable_hand_controller:={hand_controller}"]
         args.append(f"cube_colour:={s.colour}")
-        if s.auto and s.return_home and not s.preview:
+        if s.auto and s.return_home != "off" and not s.preview:
             args.append("allow_arm_init:=true")
         if s.task:
             args.append(f"task:={s.task}")
@@ -700,17 +716,27 @@ class PolicyScreen(Screen):
 
     def _hint(self):
         o = self.app.opts
-        ret = "[b green]on[/]" if self.app.eval_return else "off"
+        ret = {"off": "off", "start": "[b green]to the start pose[/]",
+               "saved": "[b green]to the saved home (also before rollout 1)[/]"}[self.app.eval_return]
         self.query_one("#hint", Static).update(
             f"Local: {escape(str(self.app.runs_root))}  ·  {escape(self.hf_status)}  ·  without HF: "
             "[b]tools/station.sh policy <run>[/b] from your own laptop\n"
             f"shift+E = lab eval {o.eval_rollouts} x {o.eval_duration:g} s, colour [b]{self.app.defaults.colour}[/b], "
-            f"{'PREVIEW' if self.app.defaults.preview else 'LIVE'}  ·  return the arm to its start pose between "
-            f"rollouts (h): {ret}")
+            f"{'PREVIEW' if self.app.defaults.preview else 'LIVE'}  ·  arm return between rollouts (h): {ret}")
 
     def action_toggle_return(self):
-        self.app.eval_return = not self.app.eval_return
-        self.notify(f"Lab eval: return the arm between rollouts {'on' if self.app.eval_return else 'off'}")
+        modes = ["off", "start", "saved"]
+        self.app.eval_return = modes[(modes.index(self.app.eval_return) + 1) % 3]
+        if self.app.eval_return == "saved":
+            try:
+                pose, frame = load_saved_home(self.app.opts.home_file)
+                self.notify(f"Lab eval: arm goes to the saved home {[round(v, 3) for v in pose[:3]]} ({frame}) "
+                            "before each rollout", markup=False)
+            except Exception as e:
+                self.notify(f"No usable saved home ({e}): return off", severity="warning", markup=False, timeout=10)
+                self.app.eval_return = "off"
+        else:
+            self.notify(f"Lab eval arm return: {self.app.eval_return}")
         self._hint()
 
     def action_refresh(self):
@@ -771,6 +797,13 @@ class PolicyScreen(Screen):
         o, d = self.app.opts, self.app.defaults
         s = Settings(**{**d.__dict__, "rollouts": o.eval_rollouts, "max_duration_s": o.eval_duration,
                         "auto": True, "gap_s": o.eval_gap, "return_home": self.app.eval_return})
+        if s.return_home == "saved":
+            try:
+                s.home_pose, s.home_frame = load_saved_home(o.home_file)
+            except Exception as e:
+                self.notify(f"Saved home unusable ({e}): lab eval not started", severity="error", markup=False,
+                            timeout=10)
+                return
         if not s.preview and not (f := self.app.bridge.franka())[0]:
             self.notify(f"Franka check failed, lab eval not started: {f[1]}", severity="error", markup=False,
                         timeout=10)
@@ -825,8 +858,9 @@ class RunScreen(Screen):
         self.next_auto_at = 0.0      # lab eval: earliest time for the next automatic start
         self.auto_label = None       # lab eval: (save fn, deadline) until the node reports the stopped run
         # lab eval return: "capture" (remember the start pose), "go" (send init_arm), "moving" (wait), None
-        self.home_phase = "capture" if session.settings.auto and session.settings.return_home \
-            and not session.settings.preview else None
+        s = session.settings
+        self.home_phase = None if not s.auto or s.preview else \
+            {"start": "capture", "saved": "set"}.get(s.return_home)
         self.home_deadline = 0.0
         self.home_sent_at = 0.0
 
@@ -932,6 +966,19 @@ class RunScreen(Screen):
             if self.home_phase == "capture" and now - self.home_sent_at > 1.0:
                 self.home_sent_at = now
                 self.bridge.send("arm_home_here")
+        elif phase == "set":       # saved home: send it, then move there before rollout 1
+            want = self.session.settings.home_pose
+            have = st.get("arm_home")
+            if have and len(have) == 7 and max(abs(a - b) for a, b in zip(have, want)) < 1e-3:
+                self.home_phase = "go"
+            elif not self.home_deadline:
+                self.home_deadline = now + 10.0
+            elif now > self.home_deadline:
+                self._abort_auto("the policy node refused the saved home (see log)")
+            if self.home_phase == "set" and now - self.home_sent_at > 1.0:
+                self.home_sent_at = now
+                self.bridge.send("arm_home_pose:" + json.dumps(
+                    {"pose": list(want), "frame": self.session.settings.home_frame}))
         elif phase == "go":
             self.bridge.send("init_arm")
             self.home_phase, self.home_deadline = "moving", now + 5.0
@@ -971,10 +1018,11 @@ class RunScreen(Screen):
             text, cls = ("SAVING…" if self.auto_label else "STOPPED\nlabel the rollout"), "pending"
         elif self.awaiting_save is not None:
             text, cls = "SAVING…", "pending"
-        elif state == "idle" and self.session.settings.auto and n_done < target and self.home_phase == "capture":
-            text, cls = "LAB EVAL: remembering the start pose…\nspace / esc = abort", "pending"
+        elif state == "idle" and self.session.settings.auto and n_done < target and self.home_phase in ("capture", "set"):
+            text, cls = "LAB EVAL: setting the arm home…\nspace / esc = abort", "pending"
         elif state == "idle" and self.session.settings.auto and n_done < target and self.home_phase:
-            text = f"LAB EVAL: arm returning to the start pose ({n_done + 1}/{target} next)\nspace / esc = STOP + abort"
+            where = "the saved home" if self.session.settings.return_home == "saved" else "the start pose"
+            text = f"LAB EVAL: arm moving to {where} ({n_done + 1}/{target} next)\nspace / esc = STOP + abort"
             cls = "running"
         elif state == "idle" and self.session.settings.auto and n_done < target:
             wait = max(0.0, self.next_auto_at - time.monotonic())
@@ -1075,7 +1123,8 @@ class RunScreen(Screen):
             if not reason.startswith("auto-stop"):
                 self._abort_auto(reason)         # operator / franka / outside stop: keep it, run no more
             self.next_auto_at = time.monotonic() + self.session.settings.gap_s
-            if self.session.settings.auto and self.session.settings.return_home and not self.session.settings.preview:
+            if self.session.settings.auto and self.session.settings.return_home != "off" \
+                    and not self.session.settings.preview:
                 self.home_phase = "go"           # gap starts once the arm is back
             # save once the node has stopped (state "pending"); labeled() saves only from that state
             self.auto_label = (lambda: labeled({"outcome": UNLABELED, "note": ""}), time.monotonic() + 5.0)
@@ -1236,8 +1285,11 @@ def parse_args(argv=None):
     ap.add_argument("--eval-duration", type=float, default=30.0, help="lab eval: seconds per rollout (default 30)")
     ap.add_argument("--eval-gap", type=float, default=5.0,
                     help="lab eval: pause between rollouts in s, to put the cube back (default 5)")
-    ap.add_argument("--eval-return", action="store_true",
-                    help="lab eval: return the arm to its start pose between rollouts by default (h toggles)")
+    ap.add_argument("--eval-return", nargs="?", const="start", default="off", choices=["off", "start", "saved"],
+                    help="lab eval arm return default (h cycles): start = the pose at the eval start, saved = the "
+                         "teleop's saved home, also before rollout 1 (default off; --eval-return alone = start)")
+    ap.add_argument("--home-file", default="~/.config/rwr/arm_home_right.json",
+                    help="saved arm home for --eval-return saved (written by the teleop, shift+H)")
     ap.add_argument("--hf-repo", default="RWR-EVOLVE/task2", help="HF model repo with trained runs")
     ap.add_argument("--deploy-repo", default="RWR-EVOLVE/policy-deployments",
                     help="HF dataset for the session logs (same as the launch's hf_repo)")

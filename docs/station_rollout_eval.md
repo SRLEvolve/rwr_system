@@ -180,10 +180,12 @@ How the app works:
    dialog, e-stop confirmation or labelling. It uses the last settings (colour, task, hand, preview) and saves every
    rollout with outcome `unlabeled`, to score later. The Franka check still applies. **Space** or **Esc** stops the
    running rollout (it is kept) and aborts the rest; Enter then continues by hand.
-   **Return to the start pose (optional, `h` on the policy list, or `--eval-return`):** the arm pose at the moment
-   the eval starts is remembered. Before every later rollout the arm moves back there in a straight line at about
-   5 cm/s (the node's `init_arm`, live only), then the gap starts; if the arm gets no closer for 5 s
-   (blocked) the eval stops. The hand is not moved. Space/Esc also stops the return.
+   **Arm return (optional, `h` on the policy list cycles off / start / saved, or `--eval-return start|saved`):**
+   `start` remembers the arm pose when the eval starts and moves back there before every later rollout. `saved`
+   uses the teleop's saved home (`~/.config/rwr/arm_home_right.json`, Shift+H in the teleop; `--home-file`) and
+   moves there before the first rollout too. The arm moves in a straight line at about 5 cm/s (the node's
+   `init_arm`, live only), then the gap starts. If the arm gets no closer for 5 s (blocked), the eval stops. The hand
+   is not moved. Space/Esc also stops the return.
 
 ## Where things end up (for checking and debugging)
 

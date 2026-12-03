@@ -285,6 +285,8 @@ class PolicyPlayerAgent(Node):
             self.start_arm_init()
         elif command == "arm_home_here":
             self.set_arm_home_here()
+        elif command.startswith("arm_home_pose:"):
+            self.set_arm_home_pose(command.split(":", 1)[1])
         elif command.startswith("colour"):
             colour = command[len("colour"):].strip(" :=")
             if self.running_policy:
@@ -616,6 +618,32 @@ class PolicyPlayerAgent(Node):
         self.arm_init_target = np.array(current, dtype=np.float64)
         self.arm_init_failed = False
         self.get_logger().info(f"Arm home set to the current pose {np.round(self.arm_init_target, 4).tolist()}.")
+        self.publish_state()
+
+    def set_arm_home_pose(self, text):
+        """init_arm target from the command: {"pose": [x, y, z, qx, qy, qz, qw], "frame": <arm command frame>}
+        (the rollout app sends the teleop's saved home, ~/.config/rwr/arm_home_right.json)."""
+        if not self.allow_arm_init or self.running_policy or self.arm_init_deadline is not None:
+            self.get_logger().warn("arm_home_pose requires live mode, allow_arm_init, and an idle policy.")
+            return
+        try:
+            d = json.loads(text)
+            pose = np.asarray(d["pose"], dtype=np.float64)
+            frame = str(d.get("frame", ""))
+            if pose.shape != (7,) or not np.isfinite(pose).all() or not np.isclose(np.linalg.norm(pose[3:]), 1.0,
+                                                                                    atol=0.001):
+                raise ValueError("pose must be [x, y, z, qx, qy, qz, qw] with a unit quaternion")
+            if not self.arm_command_frame or frame != self.arm_command_frame.lower():
+                raise ValueError(f"frame {frame!r} is not the arm command frame {self.arm_command_frame!r}")
+            # plausibility for a Panda in front of its base: not below the table, within reach
+            if not (0.05 <= pose[2] <= 0.9) or np.linalg.norm(pose[:3]) > 0.9:
+                raise ValueError(f"position {np.round(pose[:3], 3).tolist()} is out of the expected workspace")
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
+            self.get_logger().error(f"arm_home_pose refused: {e}")
+            return
+        self.arm_init_target = pose
+        self.arm_init_failed = False
+        self.get_logger().info(f"Arm home set to {np.round(pose, 4).tolist()} ({frame}).")
         self.publish_state()
 
     def abort_arm_init(self, reason):
