@@ -22,6 +22,11 @@ own laptop with `tools/station.sh policy <run>`.
 t2wm world-model students (t2wm.json + checkpoints/student.pth) run through t2wm_policy.py; they take the cube
 colour as input (setup field, `c` between rollouts).
 Policies are evaluated one at a time; going back to the list stops the launch (cameras and model are released).
+
+Lab eval (shift+E on the policy list): one keypress runs the lab protocol for the selected policy, 6 recorded rollouts
+of 30 s back to back (--eval-rollouts, --eval-duration, --eval-gap s between them). Nothing is asked: there is no
+setup dialog and no labelling, every rollout is saved with outcome "unlabeled" (score them later). It uses the last
+settings (colour, task, hand, preview). space / esc stops the running rollout and aborts the rest of the eval.
 """
 import argparse
 import json
@@ -393,6 +398,11 @@ class Settings:
     hand_on_laptop: bool
     extra_args: list
     colour: str = "red"
+    auto: bool = False       # lab eval: start rollouts back to back, save each one unlabeled
+    gap_s: float = 0.0       # lab eval: pause between rollouts
+
+
+UNLABELED = "unlabeled"   # outcome of lab-eval rollouts (scored later)
 
 
 class Session:
@@ -409,7 +419,7 @@ class Session:
 
     def summary(self):
         n = len(self.counted)
-        reached = {name: sum(1 for r in self.counted if STAGE_INDEX[r["outcome"]] >= i)
+        reached = {name: sum(1 for r in self.counted if STAGE_INDEX.get(r["outcome"], -1) >= i)
                    for i, (_, name, _) in enumerate(STAGES)}
         return n, reached
 
@@ -649,7 +659,8 @@ class OutcomeScreen(ModalScreen):
 
 
 class PolicyScreen(Screen):
-    BINDINGS = [Binding("enter", "choose", "evaluate", priority=True), Binding("r", "refresh", "refresh"),
+    BINDINGS = [Binding("enter", "choose", "evaluate", priority=True),
+                Binding("E", "lab_eval", "lab eval (shift+E)"), Binding("r", "refresh", "refresh"),
                 Binding("a", "toggle_all", "all HF checkpoints"), Binding("s", "toggle_sort", "sort"),
                 Binding("q", "app.quit", "quit")]
 
@@ -726,12 +737,27 @@ class PolicyScreen(Screen):
         self._hint()
 
     def action_choose(self):
-        t = self.query_one(DataTable)
+        if self.policies:
+            self._with_local(self.policies[self.query_one(DataTable).cursor_row], self._setup)
+
+    def action_lab_eval(self):
+        """One keypress: the lab protocol (6 x 30 s) with the last settings, no dialogs, no labels."""
         if not self.policies:
             return
-        policy = self.policies[t.cursor_row]
+        o, d = self.app.opts, self.app.defaults
+        s = Settings(**{**d.__dict__, "rollouts": o.eval_rollouts, "max_duration_s": o.eval_duration,
+                        "auto": True, "gap_s": o.eval_gap})
+        if not s.preview and not (f := self.app.bridge.franka())[0]:
+            self.notify(f"Franka check failed, lab eval not started: {f[1]}", severity="error", markup=False,
+                        timeout=10)
+            return
+        self._with_local(self.policies[self.query_one(DataTable).cursor_row],
+                         lambda policy: self.app.start_session(policy, s, remember=False))
+
+    def _with_local(self, policy, then):
+        """then(policy), after downloading it from HF if it isn't on disk."""
         if policy.local:
-            self._setup(policy)
+            then(policy)
             return
 
         def downloaded(err):
@@ -741,7 +767,7 @@ class PolicyScreen(Screen):
                 return
             self.render_table()
             policy.local = True
-            self._setup(policy)
+            then(policy)
         self.app.push_screen(BusyScreen(
             f"Downloading {policy.name} ({policy.size_mb:.0f} MB) from {self.app.opts.hf_repo}…",
             lambda: self.app.hf_downloader(self.app.opts.hf_repo, policy, self.app.runs_root)), downloaded)
@@ -772,6 +798,8 @@ class RunScreen(Screen):
         self.seen_running = False
         self.quiet_until = 0.0       # ignore a stale "pending" right after our own save/discard
         self.last_state = {}
+        self.next_auto_at = 0.0      # lab eval: earliest time for the next automatic start
+        self.auto_label = None       # lab eval: (save fn, deadline) until the node reports the stopped run
 
     def compose(self):
         yield Header()
@@ -820,6 +848,11 @@ class RunScreen(Screen):
                 self._stopped(f"franka: {franka[1]}")
                 self.notify(f"Rollout stopped, {franka[1]}", severity="error", markup=False, timeout=15)
 
+        if self.auto_label is not None and (state in ("pending", "idle", "dead") or
+                                            time.monotonic() > self.auto_label[1]):
+            fn, self.auto_label = self.auto_label[0], None
+            fn()
+
         if self.awaiting_save is not None:
             rec, before, deadline = self.awaiting_save
             if st.get("last_saved") and st.get("last_saved") != before:
@@ -841,7 +874,23 @@ class RunScreen(Screen):
                 f"{st.get('detail', 'Unsaved recording')}. Keep it? (y = save, n = discard; not counted here)"),
                 lambda keep: self.bridge.send("save" if keep else "discard"))
 
+        s = self.session.settings
+        if s.auto and state == "idle" and self.started_at is None and not self.labeling \
+                and self.awaiting_save is None and len(self.session.counted) < s.rollouts \
+                and time.monotonic() >= self.next_auto_at:
+            self.action_start()
+            if self.started_at is None:          # refused (franka): give up instead of retrying every tick
+                self._abort_auto("could not start")
+
         self._render_state(state, st)
+
+    def _abort_auto(self, why):
+        s = self.session.settings
+        if s.auto:
+            s.auto = False
+            n = len(self.session.counted)
+            self.notify(f"Lab eval aborted ({why}) after {n}/{s.rollouts} rollouts. enter = continue by hand.",
+                        severity="warning", markup=False, timeout=15)
 
     def _render_state(self, state, st):
         box = self.query_one("#state", Static)
@@ -851,11 +900,16 @@ class RunScreen(Screen):
             el = time.monotonic() - self.started_at
             maxdur = self.session.settings.max_duration_s
             text = f"RUNNING  {el:5.1f} s" + (f" / {maxdur:g}" if maxdur else "") + "\nspace / esc = STOP"
+            if self.session.settings.auto:
+                text = f"LAB EVAL {n_done + 1}/{target}  " + text + " (aborts eval)"
             cls = "running"
         elif self.labeling:
-            text, cls = "STOPPED\nlabel the rollout", "pending"
+            text, cls = ("SAVING…" if self.auto_label else "STOPPED\nlabel the rollout"), "pending"
         elif self.awaiting_save is not None:
             text, cls = "SAVING…", "pending"
+        elif state == "idle" and self.session.settings.auto and n_done < target:
+            wait = max(0.0, self.next_auto_at - time.monotonic())
+            text, cls = f"LAB EVAL: rollout {n_done + 1}/{target} starts in {wait:.0f} s\nspace / esc = abort", "pending"
         elif state == "idle":
             text = "READY\nenter = start rollout" if n_done < target else "DONE\n+ more  ·  b next policy"
             cls = "idle"
@@ -912,6 +966,7 @@ class RunScreen(Screen):
         self.bridge.send("stop")
         if self.started_at is not None:
             self._stopped("operator")
+        self._abort_auto("stopped by operator")
 
     def _stopped(self, reason):
         duration = time.monotonic() - self.started_at
@@ -927,12 +982,14 @@ class RunScreen(Screen):
             "start_time": self.started_iso, "stop_time": now_iso(), "duration_s": round(duration, 2),
             "stop_reason": reason,
         }
+        if self.session.settings.auto:
+            rec["eval_mode"] = f"lab_{self.session.settings.rollouts}x{self.session.settings.max_duration_s:g}s"
         recorded = self.last_state.get("recording", True)
 
         def labeled(result):
             self.labeling = False
             rec.update(outcome=result["outcome"], note=result["note"], counted=result["outcome"] != "discard",
-                       success=result["outcome"] == SUCCESS)
+                       success=None if result["outcome"] == UNLABELED else result["outcome"] == SUCCESS)
             self.quiet_until = time.monotonic() + 3.0
             if result["outcome"] == "discard":
                 self.bridge.send("discard")
@@ -945,6 +1002,13 @@ class RunScreen(Screen):
                 rec["episode"] = None
                 self._commit(rec, note_to_episode=False)
 
+        if self.session.settings.auto:
+            if not reason.startswith("auto-stop"):
+                self._abort_auto(reason)         # operator / franka / outside stop: keep it, run no more
+            self.next_auto_at = time.monotonic() + self.session.settings.gap_s
+            # save once the node has stopped (state "pending"); labeled() saves only from that state
+            self.auto_label = (lambda: labeled({"outcome": UNLABELED, "note": ""}), time.monotonic() + 5.0)
+            return
         self.app.push_screen(OutcomeScreen(f"Rollout {idx}: {duration:.1f} s ({reason}). Outcome?", recorded),
                              labeled)
 
@@ -957,10 +1021,15 @@ class RunScreen(Screen):
                                               severity="warning")
             self.bridge.add_note(json.dumps(rec), done)
         out = rec["outcome"]
-        style = "green" if rec.get("success") else "red" if out in ("fail", "discard") else "yellow"
+        style = "green" if rec.get("success") else "red" if out in ("fail", "discard") else \
+            "dim" if out == UNLABELED else "yellow"
         self.query_one("#results", DataTable).add_row(
             str(rec["rollout"]), Text(out, style), f"{rec['duration_s']:.0f}s", rec["note"][:30])
-        if len(self.session.counted) == self.session.settings.rollouts:
+        if len(self.session.counted) == self.session.settings.rollouts and self.session.settings.auto:
+            self.session.settings.auto = False
+            self.notify(f"Lab eval done: {self.session.settings.rollouts} rollouts saved (unlabeled). "
+                        "b for the next policy.", timeout=15, markup=False)
+        elif len(self.session.counted) == self.session.settings.rollouts:
             n, reached = self.session.summary()
             self.notify(f"Done: {reached[SUCCESS]}/{n} placed. + for more rollouts, b for the next policy.",
                         timeout=15, markup=False)
@@ -984,6 +1053,7 @@ class RunScreen(Screen):
             self.notify("init_arm sent (needs a launch with allow_arm_init:=true arm_init_pose:=...)")
 
     def action_more(self):
+        self.session.settings.auto = False
         self.session.settings.rollouts += 5
         self.notify(f"Target is now {self.session.settings.rollouts} rollouts")
 
@@ -1020,8 +1090,9 @@ class RolloutEvalApp(App):
     def on_mount(self):
         self.push_screen(PolicyScreen())
 
-    def start_session(self, policy, settings):
-        self.defaults = Settings(**{**settings.__dict__})   # remembered for the next policy
+    def start_session(self, policy, settings, remember=True):
+        if remember:
+            self.defaults = Settings(**{**settings.__dict__})   # remembered for the next policy
         self.session = Session(policy, settings, self.deployments)
         self.bridge.reset()
         self.launch = Launch(self.session.launch_args(), self.logs / f"{self.session.id}_{policy.dataset}.log",
@@ -1089,6 +1160,10 @@ def parse_args(argv=None):
     ap.add_argument("--launch-arg", action="append", default=[], metavar="KEY:=VALUE",
                     help="extra argument for run_policy_inference.launch.py (repeatable)")
     ap.add_argument("--sort", choices=["name", "newest"], default="name", help="policy list order (s toggles)")
+    ap.add_argument("--eval-rollouts", type=int, default=6, help="lab eval (shift+E): rollouts (default 6)")
+    ap.add_argument("--eval-duration", type=float, default=30.0, help="lab eval: seconds per rollout (default 30)")
+    ap.add_argument("--eval-gap", type=float, default=5.0,
+                    help="lab eval: pause between rollouts in s, to put the cube back (default 5)")
     ap.add_argument("--hf-repo", default="RWR-EVOLVE/task2", help="HF model repo with trained runs")
     ap.add_argument("--deploy-repo", default="RWR-EVOLVE/policy-deployments",
                     help="HF dataset for the session logs (same as the launch's hf_repo)")

@@ -175,6 +175,11 @@ How the app works:
    with each rollout.
 6. **More or next:** `+` adds 5 more rollouts. `b` stops the launch and goes back to the list for the next policy;
    this also uploads the session log. `ctrl+q` quits (and stops the launch).
+7. **Lab eval (shift+E on the policy list):** one keypress runs the lab protocol for the selected policy: 6 recorded
+   rollouts of 30 s back to back, 5 s apart (`--eval-rollouts`, `--eval-duration`, `--eval-gap`). There is no setup
+   dialog, e-stop confirmation or labelling. It uses the last settings (colour, task, hand, preview) and saves every
+   rollout with outcome `unlabeled`, to score later. The Franka check still applies. **Space** or **Esc** stops the
+   running rollout (it is kept) and aborts the rest; Enter then continues by hand.
 
 ## Where things end up (for checking and debugging)
 
