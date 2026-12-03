@@ -71,6 +71,11 @@ class CameraListener(Node):
             return deepcopy(self.image), self.image_stamp
 
 
+# Order of the cube_colour one-hot. Must match the training data (observations/right/cube_colour, written by the
+# curation script for colour-conditioned policies, e.g. lorenzo-all-smooth-v1).
+CUBE_COLOURS = ("red", "blue", "yellow")
+
+
 class PolicyPlayerAgent(Node):
     @staticmethod
     def _is_arm_key(key):
@@ -756,7 +761,12 @@ class PolicyPlayerAgent(Node):
                         K, D = operations["K"], operations["D"]
             images[k] = self.rosimg_to_numpy_resized(v, crop, K, D, rot90_k)
 
-        return {**images, **state_obs}, stamp_dict
+        # Operator-selected cube colour (cube_colour launch arg / "colour <c>" command) as a one-hot input. rwr_il
+        # policies only read the observation keys they were trained with, so policies without it ignore this.
+        cube_colour = np.zeros(len(CUBE_COLOURS), np.float32)
+        if self.cube_colour in CUBE_COLOURS:
+            cube_colour[CUBE_COLOURS.index(self.cube_colour)] = 1.0
+        return {**images, **state_obs, "cube_colour": cube_colour}, stamp_dict
 
     def observation_problems(self, stamp_dict):
         now = self.get_clock().now()
