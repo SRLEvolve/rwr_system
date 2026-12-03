@@ -587,6 +587,9 @@ class PolicyPlayerAgent(Node):
             return
         self.arm_init_failed = False
         self.arm_init_settled_at = None
+        self.arm_init_cmd = None          # set from the measured pose on the first tick
+        self.arm_init_prev = None
+        self.arm_init_stale_since = None
         self.arm_init_deadline = time.monotonic() + 90.0
         self.get_logger().info("Arm initialization started.")
         self.publish_state()
@@ -619,6 +622,15 @@ class PolicyPlayerAgent(Node):
         self.get_logger().error(f"Arm initialization stopped: {reason}.")
         self.publish_state()
 
+    # init_arm motion: the command walks from the measured start pose to the target at a fixed speed. The arm sits a
+    # few cm from its command under the impedance controller (gravity, the hand), so a command that only leads the
+    # measured pose by a step barely moves it; instead the command may lead by up to ARM_INIT_MAX_LEAD and waits there
+    # if the arm falls behind (a stalled arm never gets a command further than that).
+    ARM_INIT_STEP_M, ARM_INIT_STEP_RAD = 0.002, 0.015          # per 10 Hz tick: 2 cm/s, ~8.6 deg/s
+    ARM_INIT_MAX_LEAD_M, ARM_INIT_MAX_LEAD_RAD = 0.06, np.deg2rad(15.0)
+    ARM_INIT_DONE_M, ARM_INIT_DONE_RAD = 0.04, np.deg2rad(6.0)  # arrived: command at target, arm settled within this
+    ARM_INIT_STALE_S = 1.5                                      # feedback may lag this long (pause) before aborting
+
     def run_arm_init(self):
         now = time.monotonic()
         if now >= self.arm_init_deadline:
@@ -631,39 +643,55 @@ class PolicyPlayerAgent(Node):
         if (
             current is None or not np.isfinite(current).all()
             or not np.isclose(np.linalg.norm(current[3:]), 1.0, atol=0.001)
-            or self.observation_problems({"qpos_arm": stamp})
             or frame != self.arm_command_frame
         ):
-            self.abort_arm_init("right-arm feedback is missing, stale, or in a different frame")
+            self.abort_arm_init("right-arm feedback is missing or in a different frame")
             return
+        if self.observation_problems({"qpos_arm": stamp}):
+            # a short lag (CPU busy, e.g. the background episode save): hold the command, don't advance
+            self.arm_init_stale_since = self.arm_init_stale_since or now
+            if now - self.arm_init_stale_since > self.ARM_INIT_STALE_S:
+                self.abort_arm_init(f"right-arm feedback stale for over {self.ARM_INIT_STALE_S:g} s")
+            return
+        self.arm_init_stale_since = None
 
-        target = self.arm_init_target
-        offset = target[:3] - current[:3]
-        distance = np.linalg.norm(offset)
-        rotation = Rotation.from_quat(current[3:])
-        correction = (Rotation.from_quat(target[3:]) * rotation.inv()).as_rotvec()
-        angle = np.linalg.norm(correction)
-        if distance <= 0.005 and angle <= np.deg2rad(3.0):
+        def gap(a, b):
+            return (np.linalg.norm(a[:3] - b[:3]),
+                    (Rotation.from_quat(a[3:]) * Rotation.from_quat(b[3:]).inv()).magnitude())
+
+        if self.arm_init_cmd is None:
+            self.arm_init_cmd = np.array(current, dtype=np.float64)
+        cmd, target = self.arm_init_cmd, self.arm_init_target
+        lead_m, lead_rad = gap(cmd, current)
+        if lead_m <= self.ARM_INIT_MAX_LEAD_M and lead_rad <= self.ARM_INIT_MAX_LEAD_RAD:
+            offset = target[:3] - cmd[:3]
+            distance = np.linalg.norm(offset)
+            if distance > self.ARM_INIT_STEP_M:
+                offset *= self.ARM_INIT_STEP_M / distance
+            rot = Rotation.from_quat(cmd[3:])
+            correction = (Rotation.from_quat(target[3:]) * rot.inv()).as_rotvec()
+            angle = np.linalg.norm(correction)
+            if angle > self.ARM_INIT_STEP_RAD:
+                correction *= self.ARM_INIT_STEP_RAD / angle
+            cmd = np.concatenate([cmd[:3] + offset, (Rotation.from_rotvec(correction) * rot).as_quat()])
+            self.arm_init_cmd = cmd
+
+        to_go_m, to_go_rad = gap(target, current)
+        cmd_m, cmd_rad = gap(target, cmd)
+        moved = 0.0 if self.arm_init_prev is None else np.linalg.norm(current[:3] - self.arm_init_prev[:3])
+        self.arm_init_prev = np.array(current)
+        if cmd_m < 1e-4 and cmd_rad < 1e-3 and to_go_m <= self.ARM_INIT_DONE_M and to_go_rad <= self.ARM_INIT_DONE_RAD \
+                and moved < 0.001:
             if self.arm_init_settled_at is None:
                 self.arm_init_settled_at = now
-            elif now - self.arm_init_settled_at >= 0.3:
+            elif now - self.arm_init_settled_at >= 0.5:
                 self.arm_init_deadline = None
-                self.get_logger().info("Arm reached init pose. Ready for start.")
+                self.get_logger().info(f"Arm reached init pose ({to_go_m * 100:.1f} cm, {np.degrees(to_go_rad):.1f} deg "
+                                       "off). Ready for start.")
                 self.publish_state()
-            return
-
-        self.arm_init_settled_at = None
-        # Limit each requested displacement relative to the measured pose.
-        # A stalled arm cannot accumulate commands further along the path.
-        if distance > 0.002:
-            offset *= 0.002 / distance
-        if angle > 0.015:
-            correction *= 0.015 / angle
-        quaternion = (Rotation.from_rotvec(correction) * rotation).as_quat()
-        next_pose = np.concatenate([current[:3] + offset, quaternion])
-        self.control_pubs["actions_arm"].publish(
-            self.pose_message(next_pose, self.get_clock().now().to_msg())
-        )
+        else:
+            self.arm_init_settled_at = None
+        self.control_pubs["actions_arm"].publish(self.pose_message(cmd, self.get_clock().now().to_msg()))
 
     def pose_message(self, action, stamp):
         msg = PoseStamped()
