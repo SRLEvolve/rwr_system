@@ -90,6 +90,9 @@ class PolicyPlayerAgent(Node):
         self.allow_arm_init = self.get_parameter("allow_arm_init").value and not self.preview
         arm_init_pose = self.get_parameter("arm_init_pose").value
         self.arm_init_target = None
+        self.hand_open_pose = None        # hand joints when the arm home was set (lab eval start: hand open)
+        self.arm_init_release = False     # init_arm_release: open the hand (hand_open_pose) once the arm is there
+        self.arm_init_release_t0 = None
         if self.allow_arm_init and arm_init_pose:
             target = np.asarray(yaml.safe_load(arm_init_pose), dtype=np.float64)
             if target.shape != (7,) or not np.isfinite(target).all() or not np.isclose(
@@ -105,8 +108,15 @@ class PolicyPlayerAgent(Node):
         # gets uint8 pixels / 255, so value = stored / 255 exactly, 8x smaller) or "none"
         self.declare_parameter("log_images", "float")
         self.declare_parameter("episode_dir", "")         # logger dataset folder; step logs move next to episodes
+        # Arm feedback is stamped on the arm PC; its clock may run ahead of this laptop's (measured ~27 ms).
+        self.declare_parameter("max_clock_skew", 0.1)    # seconds of negative observation age tolerated
         self.declare_parameter("min_free_gb", 15.0)       # skip recording below this much free disk
         self.declare_parameter("task", "")
+        # t2wm world-model students (t2wm.json next to the checkpoint, see t2wm_policy.py): which cube colour to sort
+        # (changeable between runs with the command "colour:<red|blue|yellow>") and the frame (auto: from t2wm.json)
+        self.declare_parameter("cube_colour", "red")
+        self.declare_parameter("t2wm_frame", "auto")
+        self.cube_colour = str(self.get_parameter("cube_colour").value).lower()
 
         self.declare_parameter("inference_cfg_file", "")
         self.policy_ckpt_path = self.get_parameter("policy_ckpt_path").value
@@ -136,6 +146,7 @@ class PolicyPlayerAgent(Node):
 
         self.control_freq_hz = 10
         self.max_observation_age = 2.0 / self.control_freq_hz
+        self.max_clock_skew = float(self.get_parameter("max_clock_skew").value)
 
         # --- Load the inference config (cameras / observation / action mapping) ---
         self.inference_cfg_file = self.get_parameter("inference_cfg_file").value
@@ -195,7 +206,18 @@ class PolicyPlayerAgent(Node):
 
         # --- Load policy ---
         print(f"About to load policy")
-        self.policy = get_policy_from_ckpt(self.policy_ckpt_path)
+        run_dir = os.path.dirname(os.path.dirname(os.path.abspath(self.policy_ckpt_path)))
+        if os.path.isfile(os.path.join(run_dir, "t2wm.json")):
+            import sys
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # t2wm_policy.py is installed next to us
+            from t2wm_policy import T2wmPolicy
+            arm_key = next(k for k in self.actions_cfg if self._is_arm_key(k))
+            hand_key = next(k for k in self.actions_cfg if not self._is_arm_key(k))
+            self.policy = T2wmPolicy(self.policy_ckpt_path, colour=self.cube_colour,
+                                     frame=self.get_parameter("t2wm_frame").value, log=self.get_logger().info,
+                                     arm_key=arm_key, hand_key=hand_key)
+        else:
+            self.policy = get_policy_from_ckpt(self.policy_ckpt_path)
         self.policy.reset_policy()
 
         # --- State variables ---
@@ -264,6 +286,24 @@ class PolicyPlayerAgent(Node):
             self.get_logger().info("Policy state reset.")
         elif command == "init_arm":
             self.start_arm_init()
+        elif command == "init_arm_release":     # lab eval: carry the cube home, then open the hand there
+            self.start_arm_init(release=True)
+        elif command == "arm_home_here":
+            self.set_arm_home_here()
+        elif command.startswith("arm_home_pose:"):
+            self.set_arm_home_pose(command.split(":", 1)[1])
+        elif command.startswith("colour"):
+            colour = command[len("colour"):].strip(" :=")
+            if self.running_policy:
+                self.get_logger().warn("Stop the policy before changing the cube colour.")
+            elif colour not in ("red", "blue", "yellow"):
+                self.get_logger().warn(f"Unknown colour {colour!r}: use red, blue or yellow.")
+            else:
+                self.cube_colour = colour
+                if hasattr(self.policy, "set_colour"):
+                    self.policy.set_colour(colour)
+                self.get_logger().info(f"Cube colour: {colour}")
+                self.publish_state()
         elif command == "quit":
             if self.pending is not None:
                 self.get_logger().warn("Quitting with an unsaved recording; you'll be asked to save or discard it next time.")
@@ -313,6 +353,8 @@ class PolicyPlayerAgent(Node):
         self.episode_meta = {
             "type": "policy_deployment",
             "task": self.task,
+            "cube_colour": self.cube_colour,
+            "policy_info": self.policy.describe() if hasattr(self.policy, "describe") else {"kind": "rwr_il"},
             "run": os.path.basename(run_dir),
             "checkpoint": os.path.basename(self.policy_ckpt_path),
             "policy_ckpt_path": os.path.abspath(self.policy_ckpt_path),
@@ -339,7 +381,11 @@ class PolicyPlayerAgent(Node):
             state, detail = "idle", "Ready"
         self.state_pub.publish(ROSString(data=json.dumps({
             "state": state, "detail": detail, "recording": bool(self.record_episodes),
-            "last_saved": self.last_episode})))
+            "last_saved": self.last_episode, "colour": self.cube_colour,
+            # arm return (init_arm): moving / failed / None; arm_home = the target pose, if any
+            "arm_init": "moving" if self.arm_init_deadline is not None else "failed" if self.arm_init_failed else None,
+            "arm_home": None if self.arm_init_target is None else [round(float(v), 4) for v in self.arm_init_target],
+            "policy_kind": "t2wm" if hasattr(self.policy, "describe") else "rwr_il"})))
 
     def decision_needed(self):
         """True (and tell the operator) while a stopped run waits for save/discard."""
@@ -531,7 +577,7 @@ class PolicyPlayerAgent(Node):
             self.log_file.close()
             print(f"HDF5 file {self.log_filename} closed.")
 
-    def start_arm_init(self):
+    def start_arm_init(self, release=False):
         if not self.allow_arm_init or self.running_policy or self.arm_init_deadline is not None:
             self.get_logger().warn("init_arm requires live mode, allow_arm_init, and an idle policy.")
             return
@@ -548,13 +594,99 @@ class PolicyPlayerAgent(Node):
             return
         self.arm_init_failed = False
         self.arm_init_settled_at = None
+        self.arm_init_cmd = None          # set from the measured pose on the first tick
+        self.arm_init_prev = None
+        self.arm_init_stale_since = None
+        self.arm_init_best = None
+        self.arm_init_progress_at = None
+        self.arm_init_release = release and self.hand_open_pose is not None and "actions_hand" in self.control_pubs
+        self.arm_init_release_t0 = None
+        if release and not self.arm_init_release:
+            self.get_logger().warn("init_arm_release: no hand pose remembered or no hand output: the hand won't open.")
         self.arm_init_deadline = time.monotonic() + 90.0
         self.get_logger().info("Arm initialization started.")
+        self.publish_state()
+
+    def set_arm_home_here(self):
+        """Use the arm's current measured pose as the init_arm target (lab eval: return here between rollouts)."""
+        if not self.allow_arm_init or self.running_policy or self.arm_init_deadline is not None:
+            self.get_logger().warn("arm_home_here requires live mode, allow_arm_init, and an idle policy.")
+            return
+        with self.lock:
+            current = self.obs_values.get("qpos_arm")
+            stamp = self.obs_stamps.get("qpos_arm")
+            frame = self.arm_observation_frames.get("qpos_arm")
+        if (
+            current is None or not np.isfinite(current).all()
+            or not np.isclose(np.linalg.norm(current[3:]), 1.0, atol=0.001)
+            or self.observation_problems({"qpos_arm": stamp})
+            or not self.arm_command_frame or frame != self.arm_command_frame
+        ):
+            self.get_logger().warn("arm_home_here: right-arm feedback is missing, stale, or in a different frame.")
+            return
+        self.arm_init_target = np.array(current, dtype=np.float64)
+        self.remember_hand_open_pose()
+        self.arm_init_failed = False
+        self.get_logger().info(f"Arm home set to the current pose {np.round(self.arm_init_target, 4).tolist()}.")
+        self.publish_state()
+
+    def remember_hand_open_pose(self):
+        """The hand joints now (the lab eval sets the home before rollout 1, with the hand open) = where
+        init_arm_release opens the hand to."""
+        with self.lock:
+            hand = self.obs_values.get("qpos_hand")
+            stamp = self.obs_stamps.get("qpos_hand")
+        if hand is None or not np.isfinite(hand).all() or self.observation_problems({"qpos_hand": stamp}):
+            self.get_logger().warn("No fresh hand state: the hand will not be opened at the arm home.")
+            self.hand_open_pose = None
+        else:
+            self.hand_open_pose = np.array(hand, dtype=np.float32)
+            self.get_logger().info(f"Hand open pose for the arm return: {np.round(self.hand_open_pose, 2).tolist()}")
+
+    def set_arm_home_pose(self, text):
+        """init_arm target from the command: {"pose": [x, y, z, qx, qy, qz, qw], "frame": <arm command frame>}
+        (the rollout app sends the teleop's saved home, ~/.config/rwr/arm_home_right.json)."""
+        if not self.allow_arm_init or self.running_policy or self.arm_init_deadline is not None:
+            self.get_logger().warn("arm_home_pose requires live mode, allow_arm_init, and an idle policy.")
+            return
+        try:
+            d = json.loads(text)
+            pose = np.asarray(d["pose"], dtype=np.float64)
+            frame = str(d.get("frame", ""))
+            if pose.shape != (7,) or not np.isfinite(pose).all() or not np.isclose(np.linalg.norm(pose[3:]), 1.0,
+                                                                                    atol=0.001):
+                raise ValueError("pose must be [x, y, z, qx, qy, qz, qw] with a unit quaternion")
+            if not self.arm_command_frame or frame != self.arm_command_frame.lower():
+                raise ValueError(f"frame {frame!r} is not the arm command frame {self.arm_command_frame!r}")
+            # plausibility for a Panda in front of its base: not below the table, within reach
+            if not (0.05 <= pose[2] <= 0.9) or np.linalg.norm(pose[:3]) > 0.9:
+                raise ValueError(f"position {np.round(pose[:3], 3).tolist()} is out of the expected workspace")
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
+            self.get_logger().error(f"arm_home_pose refused: {e}")
+            return
+        self.arm_init_target = pose
+        self.remember_hand_open_pose()
+        self.arm_init_failed = False
+        self.get_logger().info(f"Arm home set to {np.round(pose, 4).tolist()} ({frame}).")
+        self.publish_state()
 
     def abort_arm_init(self, reason):
         self.arm_init_deadline = None
         self.arm_init_failed = True
         self.get_logger().error(f"Arm initialization stopped: {reason}.")
+        self.publish_state()
+
+    # init_arm motion: the command walks from the measured start pose to the target at a fixed speed. Under the
+    # impedance controller the arm trails its command (station, policy runs: median 3 cm / 9 deg, up to 13 cm /
+    # 40 deg), so the command may lead the measured pose by up to ARM_INIT_MAX_LEAD (about what the policy itself
+    # commands) and waits there if the arm falls behind. If the arm gets no closer to the target for
+    # ARM_INIT_NO_PROGRESS_S (blocked, holding against something) the motion is aborted.
+    ARM_INIT_STEP_M, ARM_INIT_STEP_RAD = 0.005, np.deg2rad(1.5)    # per 10 Hz tick: 5 cm/s, 15 deg/s
+    ARM_INIT_MAX_LEAD_M, ARM_INIT_MAX_LEAD_RAD = 0.12, np.deg2rad(35.0)
+    ARM_INIT_DONE_M, ARM_INIT_DONE_RAD = 0.05, np.deg2rad(20.0)  # arrived: command at target, arm settled within this
+    ARM_INIT_NO_PROGRESS_S = 5.0
+    ARM_INIT_STALE_S = 1.5                                      # feedback may lag this long (pause) before aborting
+    ARM_INIT_HAND_OPEN_S, ARM_INIT_DROP_WAIT_S = 1.0, 1.5       # init_arm_release: open over 1 s, then wait
 
     def run_arm_init(self):
         now = time.monotonic()
@@ -568,38 +700,93 @@ class PolicyPlayerAgent(Node):
         if (
             current is None or not np.isfinite(current).all()
             or not np.isclose(np.linalg.norm(current[3:]), 1.0, atol=0.001)
-            or self.observation_problems({"qpos_arm": stamp})
             or frame != self.arm_command_frame
         ):
-            self.abort_arm_init("right-arm feedback is missing, stale, or in a different frame")
+            self.abort_arm_init("right-arm feedback is missing or in a different frame")
+            return
+        if self.observation_problems({"qpos_arm": stamp}):
+            # a short lag (CPU busy, e.g. the background episode save): hold the command, don't advance
+            self.arm_init_stale_since = self.arm_init_stale_since or now
+            if now - self.arm_init_stale_since > self.ARM_INIT_STALE_S:
+                self.abort_arm_init(f"right-arm feedback stale for over {self.ARM_INIT_STALE_S:g} s")
+            return
+        self.arm_init_stale_since = None
+
+        if self.arm_init_release_t0 is not None:     # at home: open the hand, wait for the cube to drop
+            t = now - self.arm_init_release_t0
+            start = self.arm_init_hand_from if self.arm_init_hand_from is not None else self.hand_open_pose
+            a = min(1.0, t / self.ARM_INIT_HAND_OPEN_S)
+            hand_cmd = ((1 - a) * start + a * self.hand_open_pose).astype(np.float32)
+            stamp_msg = self.get_clock().now().to_msg()
+            self.control_pubs["actions_arm"].publish(self.pose_message(self.arm_init_cmd, stamp_msg))
+            self.control_pubs["actions_hand"].publish(numpy_to_float32_multiarray(hand_cmd))
+            if t >= self.ARM_INIT_HAND_OPEN_S + self.ARM_INIT_DROP_WAIT_S:
+                self.arm_init_deadline = None
+                self.arm_init_release_t0 = None
+                self.get_logger().info("Hand opened at the arm home (cube dropped). Ready for start.")
+                self.publish_state()
             return
 
-        target = self.arm_init_target
-        offset = target[:3] - current[:3]
-        distance = np.linalg.norm(offset)
-        rotation = Rotation.from_quat(current[3:])
-        correction = (Rotation.from_quat(target[3:]) * rotation.inv()).as_rotvec()
-        angle = np.linalg.norm(correction)
-        if distance <= 0.005 and angle <= np.deg2rad(3.0):
+        def gap(a, b):
+            return (np.linalg.norm(a[:3] - b[:3]),
+                    (Rotation.from_quat(a[3:]) * Rotation.from_quat(b[3:]).inv()).magnitude())
+
+        if self.arm_init_cmd is None:
+            self.arm_init_cmd = np.array(current, dtype=np.float64)
+        cmd, target = self.arm_init_cmd, self.arm_init_target
+        lead_m, lead_rad = gap(cmd, current)
+        if lead_m <= self.ARM_INIT_MAX_LEAD_M and lead_rad <= self.ARM_INIT_MAX_LEAD_RAD:
+            offset = target[:3] - cmd[:3]
+            distance = np.linalg.norm(offset)
+            if distance > self.ARM_INIT_STEP_M:
+                offset *= self.ARM_INIT_STEP_M / distance
+            rot = Rotation.from_quat(cmd[3:])
+            correction = (Rotation.from_quat(target[3:]) * rot.inv()).as_rotvec()
+            angle = np.linalg.norm(correction)
+            if angle > self.ARM_INIT_STEP_RAD:
+                correction *= self.ARM_INIT_STEP_RAD / angle
+            cmd = np.concatenate([cmd[:3] + offset, (Rotation.from_rotvec(correction) * rot).as_quat()])
+            self.arm_init_cmd = cmd
+
+        to_go_m, to_go_rad = gap(target, current)
+        cmd_m, cmd_rad = gap(target, cmd)
+        score = to_go_m + 0.1 * to_go_rad      # 1 cm ~ 5.7 deg
+        if self.arm_init_best is None or score < self.arm_init_best - 0.005:
+            self.arm_init_best, self.arm_init_progress_at = score, now
+        elif now - self.arm_init_progress_at > self.ARM_INIT_NO_PROGRESS_S and not (
+                cmd_m < 1e-4 and cmd_rad < 1e-3):
+            self.abort_arm_init(f"the arm got no closer for {self.ARM_INIT_NO_PROGRESS_S:g} s "
+                                f"({to_go_m * 100:.0f} cm, {np.degrees(to_go_rad):.0f} deg to go): blocked?")
+            return
+        moved = 0.0 if self.arm_init_prev is None else np.linalg.norm(current[:3] - self.arm_init_prev[:3])
+        self.arm_init_prev = np.array(current)
+        # arrived: the command is at the target and the arm has stopped. It settles where the controller holds it,
+        # a few cm / deg off; anything within the lead limits counts (warned when outside the DONE margin).
+        if cmd_m < 1e-4 and cmd_rad < 1e-3 and to_go_m <= self.ARM_INIT_MAX_LEAD_M \
+                and to_go_rad <= self.ARM_INIT_MAX_LEAD_RAD and moved < 0.002:
             if self.arm_init_settled_at is None:
                 self.arm_init_settled_at = now
-            elif now - self.arm_init_settled_at >= 0.3:
+            elif now - self.arm_init_settled_at >= 0.5:
+                off = f"{to_go_m * 100:.1f} cm, {np.degrees(to_go_rad):.1f} deg off"
+                if self.arm_init_release:
+                    self.arm_init_release = False
+                    self.arm_init_release_t0 = now
+                    with self.lock:
+                        hand_now = self.obs_values.get("qpos_hand")
+                    self.arm_init_hand_from = None if hand_now is None else np.array(hand_now, dtype=np.float32)
+                    self.get_logger().info(f"Arm at home ({off}): opening the hand.")
+                    self.control_pubs["actions_arm"].publish(self.pose_message(cmd, self.get_clock().now().to_msg()))
+                    return
                 self.arm_init_deadline = None
-                self.get_logger().info("Arm reached init pose. Ready for start.")
-            return
-
-        self.arm_init_settled_at = None
-        # Limit each requested displacement relative to the measured pose.
-        # A stalled arm cannot accumulate commands further along the path.
-        if distance > 0.002:
-            offset *= 0.002 / distance
-        if angle > 0.015:
-            correction *= 0.015 / angle
-        quaternion = (Rotation.from_rotvec(correction) * rotation).as_quat()
-        next_pose = np.concatenate([current[:3] + offset, quaternion])
-        self.control_pubs["actions_arm"].publish(
-            self.pose_message(next_pose, self.get_clock().now().to_msg())
-        )
+                if to_go_m <= self.ARM_INIT_DONE_M and to_go_rad <= self.ARM_INIT_DONE_RAD:
+                    self.get_logger().info(f"Arm reached init pose ({off}). Ready for start.")
+                else:
+                    self.get_logger().warn(f"Arm settled near the init pose but {off} (controller offset?). "
+                                           "Ready for start.")
+                self.publish_state()
+        else:
+            self.arm_init_settled_at = None
+        self.control_pubs["actions_arm"].publish(self.pose_message(cmd, self.get_clock().now().to_msg()))
 
     def pose_message(self, action, stamp):
         msg = PoseStamped()
@@ -732,7 +919,9 @@ class PolicyPlayerAgent(Node):
                 problems.append(f"{key} missing")
                 continue
             age = (now - rclpy.time.Time.from_msg(stamp)).nanoseconds / 1e9
-            if not 0.0 <= age <= self.max_observation_age:
+            if age < -self.max_clock_skew:
+                problems.append(f"{key} stamped {-age:.3f} s in the future (clock skew > {self.max_clock_skew} s)")
+            elif age > self.max_observation_age:
                 problems.append(f"{key} age {age:.3f} s")
         return problems
 

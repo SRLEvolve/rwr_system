@@ -14,9 +14,9 @@ from ament_index_python.packages import get_package_share_directory
 # record:=true (default): every start..stop of the policy is one episode, recorded by the demo logger with
 # cfgs/logger/deployment_right.yaml (both cameras, Franka pose/command/joint states, ORCA joints/commands/temps,
 # raw policy outputs) into <record_path>/<dataset_name>/<time>.h5, plus <time>.notes.json with the policy
-# metadata. Episodes stay on the laptop; move them to Brev from the Mac with `tools/station.sh to-brev` (Task2
-# repo). hf_upload:=true instead sends each finished episode to the private HF dataset hf_repo and deletes the
-# local copy once every file is confirmed there (off by default: the RWR-EVOLVE private HF storage is full).
+# metadata. hf_upload:=true (default) sends each finished episode to the HF dataset hf_repo (public, gated: downloads
+# need an approved access request) and deletes the local copy once every file is confirmed there. With
+# hf_upload:=false episodes stay on the laptop; move them to Brev with `tools/station.sh to-brev` (Task2 repo).
 # Don't run this together with record_demonstration.
 
 def launch_setup(context, *args, **kwargs):
@@ -56,6 +56,8 @@ def launch_setup(context, *args, **kwargs):
             "episode_dir": episode_dir if record else "",
             "record_episodes": record,
             "task": LaunchConfiguration("task").perform(context),
+            "cube_colour": LaunchConfiguration("cube_colour").perform(context),
+            "t2wm_frame": LaunchConfiguration("t2wm_frame").perform(context),
             "preview": preview,
             "allow_arm_init": LaunchConfiguration("allow_arm_init").perform(context) == "true",
             "arm_init_pose": ParameterValue(LaunchConfiguration("arm_init_pose"), value_type=str),
@@ -74,7 +76,7 @@ def launch_setup(context, *args, **kwargs):
         ))
 
     enable_hand_arg = LaunchConfiguration("enable_hand_controller").perform(context)
-    start_hand_controller = (enable_hand_arg == "true") or (enable_hand_arg == "auto" and not preview)
+    start_hand_controller = enable_hand_arg in ("true", "feedback") or (enable_hand_arg == "auto" and not preview)
     if start_hand_controller:
         nodes.append(Node(
             package="hand_control",
@@ -87,6 +89,7 @@ def launch_setup(context, *args, **kwargs):
                 "hand_controller/hand_chirality": "right",
                 "hand_controller/hand_cfg_name": "orcahand_v2",
                 "hand_controller/calibrate": False,
+                "hand_controller/feedback_only": enable_hand_arg == "feedback",
             }],
         ))
 
@@ -166,15 +169,17 @@ def generate_launch_description():
     enable_hand_controller_arg = DeclareLaunchArgument(
         "enable_hand_controller",
         default_value="auto",
-        choices=["auto", "true", "false"],
-        description="Start the right ORCA v2 controller ('auto' enables it in live mode and disables it in preview mode). The hand moves to neutral on startup when enabled.",
+        choices=["auto", "true", "false", "feedback"],
+        description="Start the right ORCA v2 controller. 'auto' starts it in live mode. "
+                    "'feedback' publishes calibrated joint state without initializing the motors or accepting commands. "
+                    "Full control moves the hand to neutral on startup.",
     )
 
     preview_arg = DeclareLaunchArgument(
         "preview",
         default_value="false",
         choices=["true", "false"],
-        description="Keep policy outputs on /policy_inference only and skip starting the ORCA driver unless enable_hand_controller:=true.",
+        description="Keep policy outputs on /policy_inference only. Use enable_hand_controller:=feedback for local ORCA joint state.",
     )
     allow_arm_init_arg = DeclareLaunchArgument(
         "allow_arm_init",
@@ -197,10 +202,15 @@ def generate_launch_description():
                               description="Episode folder name. Empty: policy_<run>-<checkpoint>."),
         DeclareLaunchArgument("task", default_value="",
                               description="Task description stored with each episode."),
-        DeclareLaunchArgument("hf_upload", default_value="false", choices=["true", "false"],
+        DeclareLaunchArgument("cube_colour", default_value="red", choices=["red", "blue", "yellow"],
+                              description="Cube colour to sort (input of t2wm students; stored with every episode)."),
+        DeclareLaunchArgument("t2wm_frame", default_value="auto", choices=["auto", "sim", "real"],
+                              description="t2wm students: sim = apply the fitted sim<->real offsets, real = none, "
+                                          "auto = sim unless t2wm.json has calibration params."),
+        DeclareLaunchArgument("hf_upload", default_value="true", choices=["true", "false"],
                               description="Upload recorded episodes to the Hugging Face dataset hf_repo."),
         DeclareLaunchArgument("hf_repo", default_value="RWR-EVOLVE/policy-deployments",
-                              description="Private HF dataset for deployment recordings."),
+                              description="Gated HF dataset for deployment recordings."),
         DeclareLaunchArgument("hf_delete_after_upload", default_value="true", choices=["true", "false"],
                               description="Delete each local episode once all its files are confirmed on HF."),
         DeclareLaunchArgument("enable_policy_runner", default_value="true", choices=["true", "false"],

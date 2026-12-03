@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 import numpy as np
 from std_msgs.msg import Float32MultiArray
 from std_srvs.srv import SetBool
 import os
+import signal
 from ament_index_python.packages import get_package_share_directory
 
 
@@ -17,11 +20,15 @@ class HandControllerNode(Node):
         self.declare_parameter("hand_controller/hand_chirality", "right")
         self.declare_parameter("hand_controller/calibrate", False)
         self.declare_parameter('hand_controller/compliant_test_mode', False)
+        self.declare_parameter("hand_controller/feedback_only", False)
 
         self.hand_name = self.get_parameter("hand_controller/hand_name").value
         self.chirality = self.get_parameter("hand_controller/hand_chirality").value
         self.calibrate = self.get_parameter("hand_controller/calibrate").value
         self.compliant_test_mode = self.get_parameter('hand_controller/compliant_test_mode').value
+        self.feedback_only = self.get_parameter("hand_controller/feedback_only").value
+        if self.feedback_only and self.hand_name != "orca_v2":
+            raise ValueError("Feedback-only mode requires an ORCA v2 hand")
         self.get_logger().info(f"Hand Controller Node Started with hand: {self.hand_name}")
         self.get_logger().info(f"Hand Controller Node Started with chirality: {self.chirality}")
 
@@ -48,7 +55,11 @@ class HandControllerNode(Node):
             from faive_system.src.hand_control.orca.hand_controller_v2 import OrcaHandV2
             # orca_core requires the file name config.yaml; calibration.yaml is stored next to it
             self._hc = OrcaHandV2(os.path.join(config_dir_path, self.chirality, "config.yaml"))
-            self._hc.init_joints(calibrate=self.calibrate, initialize=True, compliant_test_mode=self.compliant_test_mode)
+            if self.feedback_only:
+                self._hc.connect_for_feedback()
+                self.get_logger().info("Publishing ORCA joint feedback only")
+            else:
+                self._hc.init_joints(calibrate=self.calibrate, initialize=True, compliant_test_mode=self.compliant_test_mode)
             self._orca_timer = self.create_timer(
                 0.01, # seconds
                 self.orca_v2_control_cb,  # callback
@@ -56,6 +67,9 @@ class HandControllerNode(Node):
 
         else:
             raise NotImplementedError("Hand name not recognized")
+
+        if self.feedback_only:
+            return
 
         self.joint_angle_sub = self.create_subscription(
             Float32MultiArray, f"/{self.chirality}/hand/policy_output", self.joint_angle_cb, 0
@@ -138,18 +152,32 @@ class HandControllerNode(Node):
             return response
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = HandControllerNode()
+    stop_requested = False
+
+    def request_stop(_signum, _frame):
+        # Finish the current serial transaction before disconnecting.
+        nonlocal stop_requested
+        stop_requested = True
+
+    previous_handler = signal.signal(signal.SIGINT, request_stop)
+    node = None
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
+        rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.SIGTERM)
+        node = HandControllerNode()
+        while not stop_requested and rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.1)
+    except ExternalShutdownException:
         pass
     finally:
-        if node.hand_name == "orca_v2":
-            node._orca_timer.cancel()
-            node._hc.disconnect()
-        node.destroy_node()
-        rclpy.try_shutdown()
+        try:
+            if node is not None:
+                if node.hand_name == "orca_v2":
+                    node._orca_timer.cancel()
+                    node._hc.disconnect()
+                node.destroy_node()
+        finally:
+            rclpy.try_shutdown()
+            signal.signal(signal.SIGINT, previous_handler)
 
 if __name__ == "__main__":
     main()
