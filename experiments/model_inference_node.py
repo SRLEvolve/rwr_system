@@ -590,6 +590,8 @@ class PolicyPlayerAgent(Node):
         self.arm_init_cmd = None          # set from the measured pose on the first tick
         self.arm_init_prev = None
         self.arm_init_stale_since = None
+        self.arm_init_best = None
+        self.arm_init_progress_at = None
         self.arm_init_deadline = time.monotonic() + 90.0
         self.get_logger().info("Arm initialization started.")
         self.publish_state()
@@ -622,13 +624,15 @@ class PolicyPlayerAgent(Node):
         self.get_logger().error(f"Arm initialization stopped: {reason}.")
         self.publish_state()
 
-    # init_arm motion: the command walks from the measured start pose to the target at a fixed speed. The arm sits a
-    # few cm from its command under the impedance controller (gravity, the hand), so a command that only leads the
-    # measured pose by a step barely moves it; instead the command may lead by up to ARM_INIT_MAX_LEAD and waits there
-    # if the arm falls behind (a stalled arm never gets a command further than that).
-    ARM_INIT_STEP_M, ARM_INIT_STEP_RAD = 0.002, 0.015          # per 10 Hz tick: 2 cm/s, ~8.6 deg/s
-    ARM_INIT_MAX_LEAD_M, ARM_INIT_MAX_LEAD_RAD = 0.06, np.deg2rad(15.0)
-    ARM_INIT_DONE_M, ARM_INIT_DONE_RAD = 0.04, np.deg2rad(6.0)  # arrived: command at target, arm settled within this
+    # init_arm motion: the command walks from the measured start pose to the target at a fixed speed. Under the
+    # impedance controller the arm trails its command (station, policy runs: median 3 cm / 9 deg, up to 13 cm /
+    # 40 deg), so the command may lead the measured pose by up to ARM_INIT_MAX_LEAD (about what the policy itself
+    # commands) and waits there if the arm falls behind. If the arm gets no closer to the target for
+    # ARM_INIT_NO_PROGRESS_S (blocked, holding against something) the motion is aborted.
+    ARM_INIT_STEP_M, ARM_INIT_STEP_RAD = 0.005, np.deg2rad(1.5)    # per 10 Hz tick: 5 cm/s, 15 deg/s
+    ARM_INIT_MAX_LEAD_M, ARM_INIT_MAX_LEAD_RAD = 0.12, np.deg2rad(35.0)
+    ARM_INIT_DONE_M, ARM_INIT_DONE_RAD = 0.05, np.deg2rad(20.0)  # arrived: command at target, arm settled within this
+    ARM_INIT_NO_PROGRESS_S = 5.0
     ARM_INIT_STALE_S = 1.5                                      # feedback may lag this long (pause) before aborting
 
     def run_arm_init(self):
@@ -678,16 +682,30 @@ class PolicyPlayerAgent(Node):
 
         to_go_m, to_go_rad = gap(target, current)
         cmd_m, cmd_rad = gap(target, cmd)
+        score = to_go_m + 0.1 * to_go_rad      # 1 cm ~ 5.7 deg
+        if self.arm_init_best is None or score < self.arm_init_best - 0.005:
+            self.arm_init_best, self.arm_init_progress_at = score, now
+        elif now - self.arm_init_progress_at > self.ARM_INIT_NO_PROGRESS_S and not (
+                cmd_m < 1e-4 and cmd_rad < 1e-3):
+            self.abort_arm_init(f"the arm got no closer for {self.ARM_INIT_NO_PROGRESS_S:g} s "
+                                f"({to_go_m * 100:.0f} cm, {np.degrees(to_go_rad):.0f} deg to go): blocked?")
+            return
         moved = 0.0 if self.arm_init_prev is None else np.linalg.norm(current[:3] - self.arm_init_prev[:3])
         self.arm_init_prev = np.array(current)
-        if cmd_m < 1e-4 and cmd_rad < 1e-3 and to_go_m <= self.ARM_INIT_DONE_M and to_go_rad <= self.ARM_INIT_DONE_RAD \
-                and moved < 0.001:
+        # arrived: the command is at the target and the arm has stopped. It settles where the controller holds it,
+        # a few cm / deg off; anything within the lead limits counts (warned when outside the DONE margin).
+        if cmd_m < 1e-4 and cmd_rad < 1e-3 and to_go_m <= self.ARM_INIT_MAX_LEAD_M \
+                and to_go_rad <= self.ARM_INIT_MAX_LEAD_RAD and moved < 0.002:
             if self.arm_init_settled_at is None:
                 self.arm_init_settled_at = now
             elif now - self.arm_init_settled_at >= 0.5:
                 self.arm_init_deadline = None
-                self.get_logger().info(f"Arm reached init pose ({to_go_m * 100:.1f} cm, {np.degrees(to_go_rad):.1f} deg "
-                                       "off). Ready for start.")
+                off = f"{to_go_m * 100:.1f} cm, {np.degrees(to_go_rad):.1f} deg off"
+                if to_go_m <= self.ARM_INIT_DONE_M and to_go_rad <= self.ARM_INIT_DONE_RAD:
+                    self.get_logger().info(f"Arm reached init pose ({off}). Ready for start.")
+                else:
+                    self.get_logger().warn(f"Arm settled near the init pose but {off} (controller offset?). "
+                                           "Ready for start.")
                 self.publish_state()
         else:
             self.arm_init_settled_at = None

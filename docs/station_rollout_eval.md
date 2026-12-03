@@ -182,7 +182,8 @@ How the app works:
    running rollout (it is kept) and aborts the rest; Enter then continues by hand.
    **Return to the start pose (optional, `h` on the policy list, or `--eval-return`):** the arm pose at the moment
    the eval starts is remembered. Before every later rollout the arm moves back there in a straight line at about
-   2 cm/s (the node's `init_arm`, live only), then the gap starts. The hand is not moved. Space/Esc also stops the return.
+   5 cm/s (the node's `init_arm`, live only), then the gap starts; if the arm gets no closer for 5 s
+   (blocked) the eval stops. The hand is not moved. Space/Esc also stops the return.
 
 ## Where things end up (for checking and debugging)
 
