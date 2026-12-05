@@ -815,3 +815,15 @@ def test_hybrid_front_then_wrist_falls_back_to_wrist_when_front_is_stale(station
     s.policy.det.wrist_colours = deque(["blue"] * 5)
     propose_closed(s, offset(SEAT, [0., 0., .06]))
     assert s.policy.mode == meta.CARRY and s.policy.carry.colour == "blue"
+
+
+def test_drop_follow_tray_shifts_and_caps_the_drop(station):
+    s = station(hybrid=True, carry=carry_spec(), drop_follow_tray=True, drop_follow_max=0.05)
+    p = s.policy
+    p.meta["geometry"]["demo_tray_median"] = [0.0, 0.0, 0.0]
+    p.tray_pose = np.array([0.02, -0.01, 0.0])
+    assert np.allclose(p.drop_offset(), [0.02, -0.01])
+    p.tray_pose = np.array([0.30, 0.40, 0.0])
+    assert np.isclose(np.linalg.norm(p.drop_offset()), 0.05)
+    p.cfg["drop_follow_tray"] = False
+    assert p.drop_offset() is None

@@ -80,10 +80,13 @@ class ScriptedCarry:
         self.log = log
         self.phase = DONE
 
-    def start(self, colour, flange, hand_hold):
-        """Begin a carry from the measured flange pose holding the hand at `hand_hold` (the current grip command)."""
+    def start(self, colour, flange, hand_hold, drop_offset_xy=None):
+        """Begin a carry from the measured flange pose holding the hand at `hand_hold` (the current grip command).
+        `drop_offset_xy` (m) shifts the drop target, e.g. by how far the fitted tray moved from the demo median."""
         self.colour = colour
-        self.target = self.drop[colour]
+        self.target = self.drop[colour].copy()
+        if drop_offset_xy is not None:
+            self.target[:2] += np.asarray(drop_offset_xy, float)
         self.cmd = np.asarray(flange, float).copy()
         self.hand_hold = np.asarray(hand_hold, float).copy()
         self.last_hand = self.hand_hold

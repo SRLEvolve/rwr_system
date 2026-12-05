@@ -87,7 +87,11 @@ DEFAULTS = {
     # this lift wins (front was 100 % correct when it detected, 8,677 Dec-4 frames); otherwise the wrist votes decide.
     # "wrist" = wrist votes only (Patrik's original idea; wrist picked the right ramp on 176 / 178 Dec-4 grasps).
     "carry_colour": "front_then_wrist",
-    "front_fresh_ticks": 60,        # the front detection must be at most this many ticks before the lift decision               # ticks after lift confirmation; then fall back to the latched / front colour
+    "front_fresh_ticks": 60,
+    # shift H1 drop targets by the fitted tray translation relative to the demo median tray (geometry
+    # "demo_tray_median"); demos: tray moved ~5 cm in y, releases only weakly followed it -> default off
+    "drop_follow_tray": False,
+    "drop_follow_max": 0.06,        # m cap on that shift        # the front detection must be at most this many ticks before the lift decision               # ticks after lift confirmation; then fall back to the latched / front colour
 }
 
 
@@ -332,6 +336,7 @@ class MetaPolicy:
         if not self.tray_fitted:
             pose, _ = self.det.fit_tray(front)
             self.tray_fitted = pose is not None
+            self.tray_pose = None if pose is None else np.asarray(pose, float)
         det = self.det.locate(front)
         if det is not None and det.n_pixels < self.cfg["min_pixels_224"] * front.shape[0] * front.shape[1] / 224 ** 2:
             det = None
@@ -453,6 +458,18 @@ class MetaPolicy:
                     self.start_recover("stall", flange)
         return arm, hand
 
+    def drop_offset(self):
+        ref = getattr(self.geometry, "demo_tray_median", None)
+        if ref is None:
+            ref = self.meta["geometry"].get("demo_tray_median")
+        if not self.cfg["drop_follow_tray"] or getattr(self, "tray_pose", None) is None or ref is None:
+            return None
+        ref = np.asarray(ref["median"] if isinstance(ref, dict) else ref, float)
+        d = self.tray_pose[:2] - ref[:2]
+        n = float(np.linalg.norm(d))
+        cap = self.cfg["drop_follow_max"]
+        return d if n <= cap else d * (cap / n)
+
     def check_carry(self, flange, hand, wrist, meas_closure):
         """H1: a confirmed lift (measured hand closed, flange risen) -> wrist colour -> scripted carry."""
         closed = meas_closure >= self.cfg["grip_close"] and self.closure(hand) >= self.cfg["grip_close"]
@@ -472,7 +489,7 @@ class MetaPolicy:
                 and self.tick - self.front_recent[1] <= self.cfg["front_fresh_ticks"]):
             colour = self.front_recent[0]
             self.front_recent = None      # one carry per front observation
-            self.carry.start(colour, flange, hand)
+            self.carry.start(colour, flange, hand, self.drop_offset())
             self.mode, self.mode_ticks = CARRY, 0
             self.log(f"meta: lift confirmed, colour {colour} (front camera, fresh) -> scripted carry")
             return
@@ -490,7 +507,7 @@ class MetaPolicy:
             colour, why = (self.latched or self.colour), "front/operator fallback"
         if colour is None:
             return
-        self.carry.start(colour, flange, hand)
+        self.carry.start(colour, flange, hand, self.drop_offset())
         self.mode, self.mode_ticks = CARRY, 0
         self.log(f"meta: lift confirmed, colour {colour} ({why}) -> scripted carry")
 
