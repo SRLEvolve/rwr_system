@@ -91,6 +91,10 @@ DEFAULTS = {
     # shift H1 drop targets by the fitted tray translation relative to the demo median tray (geometry
     # "demo_tray_median"); demos: tray moved ~5 cm in y, releases only weakly followed it -> default off
     "drop_follow_tray": False,
+    # H1 lift check: a held cube blocks the fingers, so commanded minus measured mean flexion (rad) must exceed this
+    # on >= 2 of the last 3 lift ticks before a carry starts (D5b: removed most false lifts; None = off). If it never
+    # passes, the learned child simply keeps control.
+    "lift_min_finger_gap": 0.08,    # Dec-4 holds: gap median 0.23, p05 0.12 rad; open hand ~0 (p90 0.018)
     "drop_follow_max": 0.06,        # m cap on that shift        # the front detection must be at most this many ticks before the lift decision               # ticks after lift confirmation; then fall back to the latched / front colour
 }
 
@@ -354,6 +358,7 @@ class MetaPolicy:
         front = (np.transpose(g("side_view_images"), (1, 2, 0)) * 255).round().clip(0, 255).astype(np.uint8)
         flange = g("qpos_arm").astype(float)
         hand_meas = g("qpos_hand").astype(float)
+        self._hand_meas = hand_meas
         if not self.tray_fitted:
             pose, _ = self.det.fit_tray(front)
             self.tray_fitted = pose is not None
@@ -503,9 +508,16 @@ class MetaPolicy:
         elif closed and self.lift_origin_z is None:
             self.lift_origin_z = flange[2]
         if not closed or self.lift_origin_z is None or flange[2] - self.lift_origin_z < self.cfg["lift_confirm_dz"]:
-            self.wrist, self.lift_ticks = [], 0
+            self.wrist, self.lift_ticks, self.gaps = [], 0, []
             return
         self.lift_ticks += 1
+        if self.cfg["lift_min_finger_gap"] is not None:
+            hand_meas = getattr(self, "_hand_meas", None)
+            gap = (float(np.mean(np.asarray(hand)[self.flex] - hand_meas[self.flex]))
+                   if hand_meas is not None else -np.inf)
+            self.gaps = (getattr(self, "gaps", []) + [gap])[-3:]
+            if sum(g > self.cfg["lift_min_finger_gap"] for g in self.gaps) < 2:
+                return
         if (self.cfg["carry_colour"] == "front_then_wrist" and self.front_recent is not None
                 and self.tick - self.front_recent[1] <= self.cfg["front_fresh_ticks"]):
             colour = self.front_recent[0]

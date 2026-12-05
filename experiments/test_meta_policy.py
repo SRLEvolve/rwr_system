@@ -560,7 +560,7 @@ def propose_closed(s, flange, measured=CLOSE):
 
 
 def test_hybrid_needs_measured_close_then_measured_rise(station):
-    s = station(hybrid=True, carry_colour="wrist", carry=carry_spec(), wrist_votes=1)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=carry_spec(), wrist_votes=1)
     s.policy.det.wrist_colours = deque(["blue"])
     propose_closed(s, SEAT, OPEN)
     high = offset(SEAT, [0., 0., .07])
@@ -580,7 +580,7 @@ def test_hybrid_needs_measured_close_then_measured_rise(station):
     ([None]*5, "blue"),
 ])
 def test_hybrid_votes_and_front_fallback(station, votes, selected):
-    s = station(hybrid=True, carry_colour="wrist", carry=carry_spec(), latch_ticks=1, wrist_votes=3, wrist_wait=5)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=carry_spec(), latch_ticks=1, wrist_votes=3, wrist_wait=5)
     s.tick(detection=hit("blue"))
     propose_closed(s, SEAT)
     s.policy.det.wrist_colours = deque(votes)
@@ -594,7 +594,7 @@ def test_hybrid_votes_and_front_fallback(station, votes, selected):
 def test_hybrid_travels_to_wrist_drop_then_hands_back(station):
     import scripted_carry as carry
 
-    s = station(mode="router", hybrid=True, carry_colour="wrist", carry=carry_spec(carry_z=.60, retreat_dz=.3),
+    s = station(mode="router", hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=carry_spec(carry_z=.60, retreat_dz=.3),
                 grip="delay", wrist_votes=1, latch_ticks=1)
     s.tick(detection=hit("red"))
     for _ in range(4):
@@ -631,7 +631,7 @@ def test_hybrid_travels_to_wrist_drop_then_hands_back(station):
 
 
 def test_hybrid_never_opens_on_stalled_travel_and_does_not_retry_same_grasp(station):
-    s = station(hybrid=True, carry_colour="wrist", carry=carry_spec(phase_timeout=4, settle_timeout=3), wrist_votes=1)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=carry_spec(phase_timeout=4, settle_timeout=3), wrist_votes=1)
     s.policy.det.wrist_colours = deque(["red"]*20)
     propose_closed(s, SEAT)
     high = offset(SEAT, [0., 0., .06])
@@ -654,7 +654,7 @@ def test_hybrid_never_opens_on_stalled_travel_and_does_not_retry_same_grasp(stat
 
 
 def test_hybrid_stale_pause_preserves_carry_and_rebases_on_feedback(station, node):
-    s = station(hybrid=True, carry_colour="wrist", carry=carry_spec(), wrist_votes=1)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=carry_spec(), wrist_votes=1)
     s.policy.det.wrist_colours = deque(["yellow"])
     propose_closed(s, SEAT)
     high = offset(SEAT, [0., 0., .08])
@@ -676,13 +676,13 @@ def test_hybrid_rejects_invalid_drop_pose(station):
     spec = carry_spec()
     spec["drop"]["blue"][3:] = [0.]*4
     with pytest.raises(ValueError, match="pose"):
-        station(hybrid=True, carry_colour="wrist", carry=spec)
+        station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=spec)
 
 
 def test_hybrid_checks_orientation_before_releasing(station):
     spec = carry_spec(settle_timeout=5)
     spec["drop"]["red"][3:] = [0., 0., 1., 0.]
-    s = station(hybrid=True, carry_colour="wrist", carry=spec, wrist_votes=1)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=spec, wrist_votes=1)
     s.policy.det.wrist_colours = deque(["red"])
     propose_closed(s, SEAT)
     arm, _ = propose_closed(s, offset(SEAT, [0., 0., .06]))
@@ -698,7 +698,7 @@ def test_hybrid_checks_orientation_before_releasing(station):
 def test_hybrid_holds_open_at_drop_if_measured_hand_never_opens(station):
     import scripted_carry as carry
 
-    s = station(hybrid=True, carry_colour="wrist", carry=carry_spec(phase_timeout=35), wrist_votes=1)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=carry_spec(phase_timeout=35), wrist_votes=1)
     s.policy.det.wrist_colours = deque(["blue"])
     propose_closed(s, SEAT)
     arm, hand = propose_closed(s, offset(SEAT, [0., 0., .06]))
@@ -719,7 +719,7 @@ def test_hybrid_holds_open_at_drop_if_measured_hand_never_opens(station):
 def test_hybrid_discarded_open_tick_cannot_release_away_from_drop(station, node):
     import scripted_carry as carry
 
-    s = station(hybrid=True, carry_colour="wrist", carry=carry_spec(), wrist_votes=1)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=carry_spec(), wrist_votes=1)
     s.policy.det.wrist_colours = deque(["blue"])
     propose_closed(s, SEAT)
     arm, hand = propose_closed(s, offset(SEAT, [0., 0., .06]))
@@ -741,11 +741,11 @@ def test_hybrid_drop_outside_box_fails_at_load(station):
     spec = carry_spec()
     spec["drop"]["red"][1] = .9
     with pytest.raises(ValueError, match="workspace"):
-        station(carry=spec, hybrid=True, carry_colour="wrist")
+        station(carry=spec, hybrid=True, lift_min_finger_gap=None, carry_colour="wrist")
 
 
 def test_hybrid_falls_back_to_operator_without_a_front_latch(station):
-    s = station(hybrid=True, carry_colour="wrist", carry=carry_spec(), wrist_wait=3)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=carry_spec(), wrist_wait=3)
     s.policy.set_colour("yellow")
     s.policy.det.wrist_colours = deque([None]*3)
     propose_closed(s, SEAT)
@@ -756,7 +756,7 @@ def test_hybrid_falls_back_to_operator_without_a_front_latch(station):
 
 
 def test_hybrid_does_not_mix_wrist_votes_from_separate_grasps(station):
-    s = station(hybrid=True, carry_colour="wrist", carry=carry_spec())
+    s = station(hybrid=True, lift_min_finger_gap=None, carry_colour="wrist", carry=carry_spec())
     s.policy.det.wrist_colours = deque(["red", "red", "blue", "blue", "blue"])
     high = offset(SEAT, [0., 0., .06])
     propose_closed(s, SEAT)
@@ -798,7 +798,7 @@ def test_carry_quaternion_is_bounded_and_sign_aligned():
 
 def test_hybrid_front_then_wrist_prefers_a_fresh_front_detection(station):
     """Default carry_colour: a fresh open-hand front detection beats a (wrong) wrist vote; a stale one does not."""
-    s = station(hybrid=True, carry=carry_spec(), latch_ticks=1, wrist_votes=1, wrist_wait=5)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry=carry_spec(), latch_ticks=1, wrist_votes=1, wrist_wait=5)
     s.tick(detection=hit("yellow"))
     propose_closed(s, SEAT)
     s.policy.det.wrist_colours = deque(["red"] * 5)          # e.g. the red ramp filling the wrist view
@@ -807,7 +807,7 @@ def test_hybrid_front_then_wrist_prefers_a_fresh_front_detection(station):
 
 
 def test_hybrid_front_then_wrist_falls_back_to_wrist_when_front_is_stale(station):
-    s = station(hybrid=True, carry=carry_spec(), latch_ticks=1, wrist_votes=1, wrist_wait=5, front_fresh_ticks=2)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry=carry_spec(), latch_ticks=1, wrist_votes=1, wrist_wait=5, front_fresh_ticks=2)
     s.tick(detection=hit("yellow"))
     for _ in range(3):
         s.tick(detection=None)
@@ -818,7 +818,7 @@ def test_hybrid_front_then_wrist_falls_back_to_wrist_when_front_is_stale(station
 
 
 def test_drop_follow_tray_shifts_and_caps_the_drop(station):
-    s = station(hybrid=True, carry=carry_spec(), drop_follow_tray=True, drop_follow_max=0.05)
+    s = station(hybrid=True, lift_min_finger_gap=None, carry=carry_spec(), drop_follow_tray=True, drop_follow_max=0.05)
     p = s.policy
     p.meta["geometry"]["demo_tray_median"] = [0.0, 0.0, 0.0]
     p.tray_pose = np.array([0.02, -0.01, 0.0])
@@ -827,3 +827,20 @@ def test_drop_follow_tray_shifts_and_caps_the_drop(station):
     assert np.isclose(np.linalg.norm(p.drop_offset()), 0.05)
     p.cfg["drop_follow_tray"] = False
     assert p.drop_offset() is None
+
+
+def test_hybrid_finger_gap_gate_blocks_an_empty_grip_and_passes_a_held_cube(station):
+    """Measured fingers at the commanded close (empty grip): no carry. Fingers held open by a cube: carry."""
+    s = station(hybrid=True, carry=carry_spec(), latch_ticks=1, wrist_votes=1, wrist_wait=5)
+    s.tick(detection=hit("blue"))
+    propose_closed(s, SEAT)
+    for dz in (.05, .06, .07, .08):
+        propose_closed(s, offset(SEAT, [0., 0., dz]))          # measured == commanded CLOSE -> gap 0
+    assert s.policy.mode == meta.POLICY
+    s = station(hybrid=True, carry=carry_spec(), latch_ticks=1, wrist_votes=1, wrist_wait=5)
+    s.tick(detection=hit("blue"))
+    blocked = np.asarray(CLOSE, float) - 0.15                  # the cube stops the fingers 0.15 rad short
+    propose_closed(s, SEAT, blocked)
+    for dz in (.05, .06):
+        propose_closed(s, offset(SEAT, [0., 0., dz]), blocked)
+    assert s.policy.mode == meta.CARRY and s.policy.carry.colour == "blue"
