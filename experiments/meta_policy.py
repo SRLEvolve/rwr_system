@@ -96,6 +96,9 @@ DEFAULTS = {
     # passes, the learned child simply keeps control.
     # drop nudge: after a real drop by the learned policy (hand held >= nudge_min_hold ticks and lifted >= nudge_min_lift),
     # rise nudge_rise and move nudge_fraction of the way to home (at most nudge_max m), then hand back with fresh history
+    # hybrid_colours: run the scripted carry only for these cube colours (e.g. ["blue"]); for the others the learned
+    # policy carries and drops itself. None = all colours (plain H1).
+    "hybrid_colours": None,
     "drop_nudge": False,
     "nudge_rise": 0.05,
     "nudge_fraction": 0.5,
@@ -602,9 +605,7 @@ class MetaPolicy:
                 and self.tick - self.front_recent[1] <= self.cfg["front_fresh_ticks"]):
             colour = self.front_recent[0]
             self.front_recent = None      # one carry per front observation
-            self.carry.start(colour, flange, hand, self.drop_offset())
-            self.mode, self.mode_ticks = CARRY, 0
-            self.log(f"meta: lift confirmed, colour {colour} (front camera, fresh) -> scripted carry")
+            self.start_carry(colour, "front camera, fresh", flange, hand)
             return
         vote = None
         if wrist is not None:
@@ -619,6 +620,15 @@ class MetaPolicy:
         elif self.lift_ticks >= self.cfg["wrist_wait"]:
             colour, why = (self.latched or self.colour), "front/operator fallback"
         if colour is None:
+            return
+        self.start_carry(colour, why, flange, hand)
+
+    def start_carry(self, colour, why, flange, hand):
+        only = self.cfg.get("hybrid_colours")
+        if only is not None and colour not in only:
+            self.carry_needs_release = True        # the learned policy keeps this cube; re-arm after its release
+            self.wrist, self.lift_ticks = [], 0
+            self.log(f"meta: lift confirmed, colour {colour} ({why}) -> learned policy carries")
             return
         self.carry.start(colour, flange, hand, self.drop_offset())
         self.mode, self.mode_ticks = CARRY, 0

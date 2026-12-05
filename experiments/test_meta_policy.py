@@ -914,3 +914,16 @@ def test_drop_nudge_after_a_real_drop_but_not_after_a_failed_grab(station):
         if s.policy.mode == meta.POLICY:
             break
     assert s.policy.mode == meta.POLICY and not s.policy.nudging
+
+
+@pytest.mark.parametrize(("colour", "scripted"), [("blue", True), ("red", False)])
+def test_hybrid_colours_only_scripts_the_listed_colours(station, colour, scripted):
+    s = station(hybrid=True, carry=carry_spec(), latch_ticks=1, wrist_votes=1, wrist_wait=5, hybrid_colours=["blue"],
+                lift_min_finger_gap=None)
+    s.tick(detection=hit(colour))
+    propose_closed(s, SEAT)
+    propose_closed(s, offset(SEAT, [0., 0., .06]))
+    assert (s.policy.mode == meta.CARRY) is scripted
+    if not scripted:                                   # the learned child keeps control and is not re-checked
+        propose_closed(s, offset(SEAT, [0., 0., .08]))
+        assert s.policy.mode == meta.POLICY and s.policy.carry_needs_release
