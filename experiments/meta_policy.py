@@ -251,7 +251,10 @@ class MetaPolicy:
             raise ValueError(f"meta: colour_mode {mode} needs one child named 'all'")
         if mode == "conditioned" and not hasattr(self.children["all"], "set_colour"):
             raise ValueError("meta: conditioned mode needs a child with set_colour()")
-        self.operator_colour = colour if colour in COLOURS else self.cfg["default_colour"]
+        # prefer_default_colour: ignore the deployer's colour setting before the detector latches (router entries
+        # whose children are colour-agnostic: an unlatched start is most likely the colour the detector sees worst)
+        self.operator_colour = (self.cfg["default_colour"] if self.cfg.get("prefer_default_colour")
+                                or colour not in COLOURS else colour)
         self.start_episode()
         log(f"meta: {run_dir.name}/{self.variant} colour_mode={mode} grip={self.cfg['grip']} "
             f"speed={self.cfg['speed']} recover={self.cfg['recover']} reopen={self.cfg['reopen']} "
@@ -264,7 +267,7 @@ class MetaPolicy:
 
     def set_colour(self, colour):
         """Operator colour (node command 'colour:<c>'): used until the detector latches one."""
-        if colour in COLOURS:
+        if colour in COLOURS and not self.cfg.get("prefer_default_colour"):
             self.operator_colour = self.colour = colour
             self.latched = None
 

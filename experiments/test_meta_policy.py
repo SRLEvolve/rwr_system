@@ -880,3 +880,12 @@ def test_scripted_carry_without_return_home_finishes_after_the_retreat():
         if carry.done:
             break
     assert carry.done and sc.HOME not in phases and sc.RETREAT in phases
+
+
+def test_prefer_default_colour_ignores_the_operator_colour_until_a_latch(station):
+    s = station(mode="router", default_colour="yellow", prefer_default_colour=True, latch_ticks=1)
+    assert s.policy.colour == "yellow"
+    s.policy.set_colour("red")
+    assert s.policy.colour == "yellow"
+    s.tick(detection=hit("blue"))
+    assert s.policy.colour == "blue"
