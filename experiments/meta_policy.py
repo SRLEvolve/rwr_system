@@ -123,6 +123,25 @@ def step_towards(p_from, p_to, max_step):
     return np.asarray(p_to, float) if n <= max_step else np.asarray(p_from, float) + d * (max_step / n)
 
 
+def fetch_child(path, runs_root, repo, log=print):
+    """A child run that is not on the laptop yet: fetch it from the HF model repo like rollout_eval's picker does
+    (<run>/checkpoints/<file>.pth + the run's config*.yaml / CODE_VERSION* / t2wm.json)."""
+    rel = Path(path).relative_to(runs_root)
+    if len(rel.parts) != 3 or rel.parts[1] != "checkpoints":
+        raise FileNotFoundError(f"meta: child {path} missing (expected <run>/checkpoints/<file>.pth under {runs_root})")
+    run = rel.parts[0]
+    log(f"meta: child {rel} not on disk, fetching it from HF {repo} ...")
+    try:
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo, allow_patterns=[str(rel), f"{run}/config*.yaml", f"{run}/CODE_VERSION*",
+                                                f"{run}/t2wm.json"], local_dir=str(runs_root))
+    except Exception as e:  # offline lab network, no token, ...
+        raise FileNotFoundError(f"meta: child {path} missing and the HF fetch failed ({e}); copy the run folder "
+                                f"'{run}' into {runs_root} (pendrive / policies_offline)") from e
+    if not Path(path).exists():
+        raise FileNotFoundError(f"meta: child {path} is not in HF {repo} either; copy '{run}' into {runs_root}")
+
+
 class MetaPolicy:
     def __init__(self, ckpt_path, load_child, log=print, arm_key="actions_arm", hand_key="actions_hand",
                  colour="red"):
@@ -169,6 +188,8 @@ class MetaPolicy:
                 source = "scripted_cube"
             else:
                 path = runs_root / spec["ckpt"]
+                if not path.exists():
+                    fetch_child(path, runs_root, self.meta.get("hf_repo", "RWR-EVOLVE/task2"), log)
                 child = load_child(str(path))
                 source = str(path)
             if hasattr(child, "set_speed"):
