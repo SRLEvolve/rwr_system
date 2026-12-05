@@ -862,3 +862,21 @@ def test_colour_obs_child_injects_the_latched_colour_onehot():
     c.set_colour("yellow")
     c.predict_action({"qpos_arm": torch.zeros(1, 7)})
     assert seen == [[[1.0, 0.0, 0.0]], [[0.0, 0.0, 1.0]]]
+
+
+def test_scripted_carry_without_return_home_finishes_after_the_retreat():
+    import scripted_carry as sc
+    q = [1.0, 0.0, 0.0, 0.0]
+    drop = {c: np.r_[0.6, 0.0, 0.33, q] for c in ("red", "blue", "yellow")}
+    carry = sc.ScriptedCarry(drop, np.r_[0.45, 0.0, 0.34, q], np.zeros(17), return_home=False, log=lambda *a: None)
+    flange = np.r_[0.45, 0.0, 0.22, q]
+    carry.start("red", flange, np.ones(17))
+    phases = []
+    for _ in range(400):
+        arm, hand = carry.act(flange, hand_is_open=True) if "hand_is_open" in sc.ScriptedCarry.act.__code__.co_varnames \
+            else carry.act(flange)
+        flange = arm.copy()                      # ideal arm: reaches each command
+        phases.append(carry.phase)
+        if carry.done:
+            break
+    assert carry.done and sc.HOME not in phases and sc.RETREAT in phases

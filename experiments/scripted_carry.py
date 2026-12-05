@@ -50,7 +50,9 @@ class ScriptedCarry:
 
     def __init__(self, drop, home, hand_open, carry_z=None, travel_step=0.025, rot_step=0.08, vertical_step=0.015,
                  settle_tol=0.03, settle_ticks=4, settle_timeout=25, open_ticks=6, wait_ticks=5, retreat_dz=0.10,
-                 home_tol=0.03, phase_timeout=60, speed=1.0, log=print, bounds=None, rot_tol=0.12):
+                 home_tol=0.03, phase_timeout=60, speed=1.0, log=print, bounds=None, rot_tol=0.12,
+                 return_home=True):
+        self.return_home = bool(return_home)   # False: hand back to the learned policy right after the retreat
         self.drop = {c: np.asarray(p, float) for c, p in drop.items()}
         self.home = np.asarray(home, float)
         self.hand_open = np.asarray(hand_open, float)
@@ -174,7 +176,11 @@ class ScriptedCarry:
             hand = self.hand_open
             self._go(self.retreat_goal, self.vertical_step * 1.5)
             if flange[2] >= self.retreat_goal[2] - 0.03:
-                self._next(HOME)
+                if self.return_home:
+                    self._next(HOME)
+                else:
+                    self._next(DONE)
+                    self.log("carry: done (no return home)")
             elif self.ticks >= self.phase_timeout:
                 self._abort(flange)
         elif self.phase == HOME:
