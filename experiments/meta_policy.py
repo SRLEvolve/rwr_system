@@ -144,7 +144,7 @@ def fetch_child(path, runs_root, repo, log=print):
 
 class MetaPolicy:
     def __init__(self, ckpt_path, load_child, log=print, arm_key="actions_arm", hand_key="actions_hand",
-                 colour="red"):
+                 colour="red", fetch=None):
         ckpt_path = Path(ckpt_path).absolute()  # the run and variant belong to the named checkpoint
         run_dir = ckpt_path.parent.parent
         self.meta = json.loads((run_dir / "meta.json").read_text())
@@ -188,8 +188,8 @@ class MetaPolicy:
                 source = "scripted_cube"
             else:
                 path = runs_root / spec["ckpt"]
-                if not path.exists():
-                    fetch_child(path, runs_root, self.meta.get("hf_repo", "RWR-EVOLVE/task2"), log)
+                if not path.exists() and fetch is not None:     # the station node passes fetch_child
+                    fetch(path, runs_root, self.meta.get("hf_repo", "RWR-EVOLVE/task2"), log)
                 child = load_child(str(path))
                 source = str(path)
             if hasattr(child, "set_speed"):

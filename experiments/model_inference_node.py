@@ -211,11 +211,12 @@ class PolicyPlayerAgent(Node):
             # meta policy (meta_policy.py): children + cube/colour detector + scripted layers
             import sys
             sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # meta_policy.py, cube_detector.py
-            from meta_policy import MetaPolicy
+            from meta_policy import MetaPolicy, fetch_child
             arm_key = next(k for k in self.actions_cfg if self._is_arm_key(k))
             hand_key = next(k for k in self.actions_cfg if not self._is_arm_key(k))
             self.policy = MetaPolicy(self.policy_ckpt_path, self.load_policy, log=self.get_logger().info,
-                                     arm_key=arm_key, hand_key=hand_key, colour=self.cube_colour)
+                                     arm_key=arm_key, hand_key=hand_key, colour=self.cube_colour,
+                                     fetch=fetch_child)
         else:
             self.policy = self.load_policy(self.policy_ckpt_path)
         self.policy.reset_policy()
