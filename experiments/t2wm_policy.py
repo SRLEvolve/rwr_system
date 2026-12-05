@@ -178,7 +178,7 @@ class T2wmPolicy:
 
     def __init__(self, ckpt_path, colour="red", frame="auto", device=None, encoder=None, log=print,
                  arm_key="actions_arm", hand_key="actions_hand"):
-        ckpt_path = Path(ckpt_path).resolve()
+        ckpt_path = Path(ckpt_path).absolute()
         self.meta = json.loads((ckpt_path.parent.parent / "t2wm.json").read_text())
         self.dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
         if not self.dev.startswith("cuda"):
@@ -207,6 +207,7 @@ class T2wmPolicy:
         self.enc = encoder or load_encoder(self.dev)
         self.arm_key, self.hand_key = arm_key, hand_key
         self.set_colour(colour)
+        self.speed = 1.0
         self.reset_policy()
         log(f"t2wm: {ckpt_path.parent.parent.name} exec={self.mode} k={self.ens_k} frame={self.frame} "
             f"offset_xyz={self.fb.round(4).tolist()} colour={self.colour_name} device={self.dev}")
@@ -220,6 +221,34 @@ class T2wmPolicy:
             raise ValueError(f"colour must be one of {sorted(COLOURS)}")
         self.colour_name = colour
         self.colour = torch.tensor([COLOURS[colour]], device=self.dev)
+
+    def set_speed(self, speed):
+        """Playback speed (1 = as trained). A chunk issued at tick t0 is read at row (t - t0) * s + (s - 1), linearly
+        interpolated (quaternions sign-aligned and renormalised), so s > 1 runs the demonstrated motion faster."""
+        if not 0.5 <= float(speed) <= 2.0:
+            raise ValueError("t2wm: speed must be within 0.5 .. 2")
+        self.speed = float(speed)
+
+    def row(self, c, idx, origin=None):
+        """Sample a future row. At issuance row -1 is the measured pose, and row 0 is the first target."""
+        i0 = int(math.floor(idx))
+        f = idx - i0
+        if i0 == -1:
+            if origin is None:
+                raise ValueError("t2wm: fractional first step needs the measured chunk origin")
+            a, b = origin, c[0].copy()
+        elif f < 1e-9 or i0 + 1 >= len(c):
+            return c[min(i0, len(c) - 1)].copy()
+        else:
+            a, b = c[i0], c[i0 + 1].copy()
+        if np.dot(a[3:7], b[3:7]) < 0:
+            b[3:7] = -b[3:7]
+        r = (1 - f) * a + f * b
+        r[3:7] /= np.linalg.norm(r[3:7])
+        return r
+
+    def idx(self, t0):
+        return (self.t - t0) * self.speed + (self.speed - 1.0)
 
     def reset_policy(self):
         self.t = 0
@@ -240,17 +269,19 @@ class T2wmPolicy:
         qa[:3] += self.fb                                     # real -> sim frame
         qa[3:] = align_quat(qa[None, 3:])[0]
         qh = np.asarray(qpos_hand, dtype=np.float32) + self.hb
-        p = torch.from_numpy(np.concatenate([qa, qh]))[None].to(self.dev)
+        origin = np.concatenate([qa, qh])
+        p = torch.from_numpy(origin)[None].to(self.dev)
         if self.dev.startswith("cuda"):
             with torch.autocast("cuda", torch.bfloat16):
                 ch = self.pol(z, p, self.colour)[0].float().cpu().numpy()
         else:
             ch = self.pol(z.float(), p, self.colour)[0].float().cpu().numpy()
         if self.mode == "first":
-            a = ch[0].copy()
+            a = self.row(ch, self.idx(self.t), origin)
         else:
-            self.hist = [(t0, c) for t0, c in self.hist if self.t - t0 < len(c)] + [(self.t, ch)]
-            acts = np.stack([c[self.t - t0] for t0, c in self.hist])
+            self.hist = [(t0, c) for t0, c in self.hist if self.idx(t0) <= len(c) - 1 + 1e-9] + [(self.t, ch)]
+            # At supported speeds (>= 0.5) only the newly issued chunk can have a negative index.
+            acts = np.stack([self.row(c, self.idx(t0), origin) for t0, c in self.hist])
             w = np.exp(-self.ens_k * np.arange(len(acts)))   # ACT: w_i = exp(-k*i), i = 0 the oldest chunk
             w = w / w.sum()
             q = acts[:, 3:7] * np.sign((acts[:, 3:7] * acts[-1:, 3:7]).sum(-1, keepdims=True))

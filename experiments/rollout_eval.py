@@ -127,7 +127,7 @@ def hf_list(repo):
         if len(parts) == 3 and parts[1] == "checkpoints" and parts[2].endswith(".pth"):
             runs.setdefault(parts[0], {"ckpts": {}, "extra": []})["ckpts"][parts[2]] = s.size or 0
         elif len(parts) == 2 and (parts[1].startswith("config") and parts[1].endswith(".yaml")
-                                  or parts[1].startswith("CODE_VERSION") or parts[1] == "t2wm.json"):
+                                  or parts[1].startswith("CODE_VERSION") or parts[1] in ("t2wm.json", "meta.json")):
             runs.setdefault(parts[0], {"ckpts": {}, "extra": []})["extra"].append(s.rfilename)
     return {r: v for r, v in runs.items() if v["ckpts"]}
 
@@ -181,11 +181,12 @@ def find_policies(runs_root, deployments, hf_runs=None, all_ckpts=False, sort="n
         p = Policy(
             run=run_dir.name, ckpt=ckpt,
             has_config=(run_dir / "config.yaml").exists() or (ckpt.parent / "config.yaml").exists()
-            or (run_dir / "t2wm.json").exists(),
+            or (run_dir / "t2wm.json").exists() or (run_dir / "meta.json").exists(),
             trained_commit=read_stamp(run_dir / "CODE_VERSION").get("commit", "")[:7],
             mtime=ckpt.stat().st_mtime, size_mb=ckpt.stat().st_size / 1e6,
             dataset=dataset_name(run_dir.name, ckpt),
-            kind="t2wm" if (run_dir / "t2wm.json").exists() else "rwr_il")
+            kind="meta" if (run_dir / "meta.json").exists() else "t2wm" if (run_dir / "t2wm.json").exists()
+            else "rwr_il")
         p.past = past_outcomes(Path(deployments) / p.dataset)
         out.append(p)
     out.sort(key=lambda p: (-p.mtime, p.name))
@@ -197,11 +198,12 @@ def find_policies(runs_root, deployments, hf_runs=None, all_ckpts=False, sort="n
                 continue
             ckpt = Path(runs_root) / run / "checkpoints" / name
             t2wm = any(f.endswith("/t2wm.json") for f in v["extra"])
-            if not (all_ckpts or name == "best_model.pth" or t2wm):
+            meta = any(f.endswith("/meta.json") for f in v["extra"])   # meta policy: every variant is listed
+            if not (all_ckpts or name == "best_model.pth" or t2wm or meta):
                 continue
-            p = Policy(run=run, ckpt=ckpt, has_config=t2wm or any(f.endswith("/config.yaml") for f in v["extra"]),
+            p = Policy(run=run, ckpt=ckpt, has_config=t2wm or meta or any(f.endswith("/config.yaml") for f in v["extra"]),
                        trained_commit="", mtime=0.0, size_mb=size / 1e6, dataset=dataset_name(run, ckpt),
-                       kind="t2wm" if t2wm else "rwr_il", local=False,
+                       kind="meta" if meta else "t2wm" if t2wm else "rwr_il", local=False,
                        hf_files=[*v["extra"], f"{run}/checkpoints/{name}"])
             p.past = past_outcomes(Path(deployments) / p.dataset)
             remote.append(p)

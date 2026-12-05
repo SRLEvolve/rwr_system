@@ -207,17 +207,17 @@ class PolicyPlayerAgent(Node):
         # --- Load policy ---
         print(f"About to load policy")
         run_dir = os.path.dirname(os.path.dirname(os.path.abspath(self.policy_ckpt_path)))
-        if os.path.isfile(os.path.join(run_dir, "t2wm.json")):
+        if os.path.isfile(os.path.join(run_dir, "meta.json")):
+            # meta policy (meta_policy.py): children + cube/colour detector + scripted layers
             import sys
-            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # t2wm_policy.py is installed next to us
-            from t2wm_policy import T2wmPolicy
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # meta_policy.py, cube_detector.py
+            from meta_policy import MetaPolicy
             arm_key = next(k for k in self.actions_cfg if self._is_arm_key(k))
             hand_key = next(k for k in self.actions_cfg if not self._is_arm_key(k))
-            self.policy = T2wmPolicy(self.policy_ckpt_path, colour=self.cube_colour,
-                                     frame=self.get_parameter("t2wm_frame").value, log=self.get_logger().info,
-                                     arm_key=arm_key, hand_key=hand_key)
+            self.policy = MetaPolicy(self.policy_ckpt_path, self.load_policy, log=self.get_logger().info,
+                                     arm_key=arm_key, hand_key=hand_key, colour=self.cube_colour)
         else:
-            self.policy = get_policy_from_ckpt(self.policy_ckpt_path)
+            self.policy = self.load_policy(self.policy_ckpt_path)
         self.policy.reset_policy()
 
         # --- State variables ---
@@ -253,9 +253,12 @@ class PolicyPlayerAgent(Node):
             if not self.running_policy:
                 if self.decision_needed():
                     return
-                self.start_episode_recording()
+                if hasattr(self.policy, "start_episode"):
+                    self.policy.start_episode()
+                else:
+                    self.policy.reset_policy()
+                self.start_episode_recording()  # record describe() after the new episode is initialized
                 self.start_logging()
-                self.policy.reset_policy()
                 self.policy_stamp = None
                 self.running_policy = True
                 self.get_logger().info("Policy started.")
@@ -542,6 +545,22 @@ class PolicyPlayerAgent(Node):
             self.log_file = None
             self.log_filename = None
 
+    def load_policy(self, ckpt_path):
+        """A t2wm student (t2wm.json next to checkpoints/) or an srl_il run. Students share one DINOv2 encoder."""
+        run_dir = os.path.dirname(os.path.dirname(os.path.abspath(ckpt_path)))
+        if os.path.isfile(os.path.join(run_dir, "t2wm.json")):
+            import sys
+            sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))   # t2wm_policy.py is installed next to us
+            from t2wm_policy import T2wmPolicy
+            arm_key = next(k for k in self.actions_cfg if self._is_arm_key(k))
+            hand_key = next(k for k in self.actions_cfg if not self._is_arm_key(k))
+            policy = T2wmPolicy(ckpt_path, colour=self.cube_colour, frame=self.get_parameter("t2wm_frame").value,
+                                log=self.get_logger().info, arm_key=arm_key, hand_key=hand_key,
+                                encoder=getattr(self, "_t2wm_encoder", None))
+            self._t2wm_encoder = policy.enc
+            return policy
+        return get_policy_from_ckpt(ckpt_path)
+
     def rosimg_to_numpy_resized(self, img, crop,  K=None, D=None, rot90_k=0):
         """
         crop: top, bottom, left, right
@@ -815,6 +834,9 @@ class PolicyPlayerAgent(Node):
                     return False
                 messages[key] = self.pose_message(action, stamp)
             else:
+                if action.shape != (self.hand_qpos_dim,):
+                    self.discard_actions(f"invalid {key} hand shape {action.shape}")
+                    return False
                 messages[key] = numpy_to_float32_multiarray(action)
 
         self.policy_stamp = stamp
@@ -835,6 +857,10 @@ class PolicyPlayerAgent(Node):
             pose.orientation.w,
         ]
         frame = msg.header.frame_id
+        if (not np.isfinite(position + quaternion).all()
+                or not np.isclose(np.linalg.norm(quaternion), 1.0, atol=0.001)):
+            self._invalidate_obs(key, f"{key} expected finite XYZ and a unit quaternion")
+            return
         if self.arm_command_frame and frame != self.arm_command_frame:
             with self.lock:
                 self.obs_values[key] = None
@@ -926,7 +952,7 @@ class PolicyPlayerAgent(Node):
         return problems
 
     def discard_actions(self, reason):
-        self.policy.reset_policy()
+        getattr(self.policy, "on_discard", self.policy.reset_policy)()
         self.policy_stamp = None
         self.get_logger().warn(f"Policy output paused: {reason}", throttle_duration_sec=2.0)
 
