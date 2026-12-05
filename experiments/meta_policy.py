@@ -94,6 +94,14 @@ DEFAULTS = {
     # H1 lift check: a held cube blocks the fingers, so commanded minus measured mean flexion (rad) must exceed this
     # on >= 2 of the last 3 lift ticks before a carry starts (D5b: removed most false lifts; None = off). If it never
     # passes, the learned child simply keeps control.
+    # drop nudge: after a real drop by the learned policy (hand held >= nudge_min_hold ticks and lifted >= nudge_min_lift),
+    # rise nudge_rise and move nudge_fraction of the way to home (at most nudge_max m), then hand back with fresh history
+    "drop_nudge": False,
+    "nudge_rise": 0.05,
+    "nudge_fraction": 0.5,
+    "nudge_max": 0.15,
+    "nudge_min_hold": 15,
+    "nudge_min_lift": 0.04,
     "lift_min_finger_gap": 0.08,    # Dec-4 holds: gap median 0.23, p05 0.12 rad; open hand ~0 (p90 0.018)
     "drop_follow_max": 0.06,        # m cap on that shift        # the front detection must be at most this many ticks before the lift decision               # ticks after lift confirmation; then fall back to the latched / front colour
 }
@@ -283,6 +291,9 @@ class MetaPolicy:
         self.released_since_latch = False
         self.measured_closed = False
         self.carry_needs_release = False
+        self.just_released = False
+        self.hold_z, self.hold_ticks, self.hold_max_z = None, 0, None
+        self.nudging = False
         self.tick = 0
         self.front_recent = None          # (colour, tick) of the last open-hand front detection
         self.reset_policy()
@@ -306,6 +317,7 @@ class MetaPolicy:
         self.waypoints = []
         self.cmd = None                   # last commanded arm pose (recover interpolation)
         self.recover_dwell = 0
+        self.nudging = False
         self.wrist = []                   # wrist-camera colour votes since the lift was confirmed
         self.lift_ticks = 0
         self.lift_origin_z = None
@@ -347,6 +359,7 @@ class MetaPolicy:
         elif closure <= self.cfg["grip_open"] and self.measured_closed:
             self.measured_closed = False
             self.released_since_latch = True
+            self.just_released = True
         if (det is None or closure > self.cfg["grip_open"]
                 or (self.latched is not None and not self.released_since_latch)):
             self.candidate, self.candidate_n = None, 0
@@ -367,8 +380,36 @@ class MetaPolicy:
                     self.children[self.colour].reset_policy()
             self.log(f"meta: colour latched {self.colour}")
 
+    def track_hold(self, flange, meas_closure):
+        """Hold bookkeeping for the drop nudge: ticks held and lift since the measured close."""
+        if meas_closure >= self.cfg["grip_close"]:
+            if self.hold_z is None:
+                self.hold_z, self.hold_ticks, self.hold_max_z = flange[2], 0, flange[2]
+            self.hold_ticks += 1
+            self.hold_max_z = max(self.hold_max_z, flange[2])
+        elif meas_closure <= self.cfg["grip_open"] and self.hold_z is not None and not self.just_released:
+            self.hold_z = None
+
+    def start_nudge(self, flange):
+        rise = np.asarray(flange, float).copy()
+        rise[2] += self.cfg["nudge_rise"]
+        d = self.home[:3] - rise[:3]
+        n = float(np.linalg.norm(d))
+        step = min(self.cfg["nudge_fraction"] * n, self.cfg["nudge_max"])
+        part = rise.copy()
+        if n > 1e-6:
+            part[:3] = rise[:3] + d * (step / n)
+        part[3:] = self.home[3:]
+        self.start_recover("drop nudge", flange)
+        self.waypoints = [rise, part]
+        if self.cfg["box"]:
+            for w in self.waypoints:
+                w[:3] = np.clip(w[:3], self.box_lo, self.box_hi)
+        self.nudging = True
+
     def start_recover(self, why, flange, look=False):
         self.mode, self.mode_ticks = RECOVER, 0
+        self.nudging = False
         self.waypoints = [self.home.copy()]
         if look:
             for off in self.cfg["scan_offsets"]:
@@ -407,6 +448,14 @@ class MetaPolicy:
         if self.gate_closed is None:
             self.gate_closed = meas_closure >= self.cfg["grip_close"]
         self.update_colour(None if self.mode == CARRY else det, meas_closure)
+        self.track_hold(flange, meas_closure)
+        if self.just_released:
+            self.just_released = False
+            genuine = (self.hold_z is not None and self.hold_ticks >= self.cfg["nudge_min_hold"]
+                       and self.hold_max_z - self.hold_z >= self.cfg["nudge_min_lift"])
+            self.hold_z = None
+            if self.cfg["drop_nudge"] and genuine and self.mode == POLICY:
+                self.start_nudge(flange)
         self.tick += 1
         if det is not None and self.mode != CARRY and meas_closure <= self.cfg["grip_open"]:
             self.front_recent = (det.colour, self.tick)
@@ -612,7 +661,7 @@ class MetaPolicy:
         done = False
         if self.recover_dwell >= self.cfg["recover_dwell"]:
             self.recover_dwell = 0
-            if det is not None or len(self.waypoints) == 1:
+            if (det is not None and not self.nudging) or len(self.waypoints) == 1:
                 done = True                     # at home (or seeing the cube): hand back to the child
             else:
                 self.waypoints.pop(0)           # cube still unseen: next look-around waypoint
@@ -623,5 +672,6 @@ class MetaPolicy:
             self.open_ticks = 0
             for c in self.children.values():
                 c.reset_policy()
-            self.log("meta: recover done")
+            self.log("meta: nudge done" if self.nudging else "meta: recover done")
+            self.nudging = False
         return arm, self.home_hand.copy()

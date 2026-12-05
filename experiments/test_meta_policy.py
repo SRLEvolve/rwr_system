@@ -889,3 +889,28 @@ def test_prefer_default_colour_ignores_the_operator_colour_until_a_latch(station
     assert s.policy.colour == "yellow"
     s.tick(detection=hit("blue"))
     assert s.policy.colour == "blue"
+
+
+def test_drop_nudge_after_a_real_drop_but_not_after_a_failed_grab(station):
+    s = station(drop_nudge=True, stall_ticks=1000, unseen_ticks=1000)
+    # failed grab: closes briefly at the seat, no lift, opens -> no nudge
+    for _ in range(5):
+        s.tick(SEAT, CLOSE)
+    s.tick(SEAT, OPEN)
+    assert s.policy.mode == meta.POLICY
+    # real drop: hold 20 ticks while lifting 8 cm, then open -> nudge (rise, then part of the way home)
+    for k in range(20):
+        s.tick(offset(SEAT, [0., 0., 0.004 * k]), CLOSE)
+    top = offset(SEAT, [0., 0., 0.08])
+    s.tick(top, OPEN)
+    assert s.policy.mode == meta.RECOVER and s.policy.nudging and len(s.policy.waypoints) == 2
+    rise, part = s.policy.waypoints
+    assert np.isclose(rise[2], top[2] + 0.05)
+    assert np.linalg.norm(part[:3] - rise[:3]) <= 0.15 + 1e-9
+    # follow the commands until it hands back
+    arm = top
+    for _ in range(200):
+        arm, _ = s.tick(arm, OPEN)
+        if s.policy.mode == meta.POLICY:
+            break
+    assert s.policy.mode == meta.POLICY and not s.policy.nudging
