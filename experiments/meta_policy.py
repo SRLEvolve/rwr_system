@@ -127,6 +127,30 @@ def step_towards(p_from, p_to, max_step):
     return np.asarray(p_to, float) if n <= max_step else np.asarray(p_from, float) + d * (max_step / n)
 
 
+class ColourObsChild:
+    """srl_il child trained with a colour one-hot observation (e.g. right/cube_colour, [red, blue, yellow]) that the
+    station node does not provide: inject the meta layer's colour into obs[key] on every call."""
+
+    ORDERS = {"onehot_rby": ("red", "blue", "yellow")}
+
+    def __init__(self, child, key="cube_colour", order="onehot_rby", colour="red"):
+        self.child, self.key, self.order = child, key, self.ORDERS[order]
+        self.set_colour(colour)
+
+    def set_colour(self, colour):
+        self.colour_name = colour
+        self.onehot = torch.tensor([[1.0 if c == colour else 0.0 for c in self.order]], dtype=torch.float32)
+
+    def reset_policy(self):
+        self.child.reset_policy()
+
+    def describe(self):
+        return {"kind": "rwr_il+colour_obs", "key": self.key, "colour": self.colour_name}
+
+    def predict_action(self, obs, dbg_info=None):
+        return self.child.predict_action({**obs, self.key: self.onehot}, dbg_info)
+
+
 def fetch_child(path, runs_root, repo, log=print):
     """A child run that is not on the laptop yet: fetch it from the HF model repo like rollout_eval's picker does
     (<run>/checkpoints/<file>.pth + the run's config*.yaml / CODE_VERSION* / t2wm.json)."""
@@ -196,6 +220,10 @@ class MetaPolicy:
                     fetch(path, runs_root, self.meta.get("hf_repo", "RWR-EVOLVE/task2"), log)
                 child = load_child(str(path))
                 source = str(path)
+                if spec.get("colour_obs"):
+                    child = ColourObsChild(child, spec.get("colour_obs_key", "cube_colour"), spec["colour_obs"],
+                                           colour if colour in COLOURS else "red")
+                    source += f" (+{spec['colour_obs']} -> obs[{child.key}])"
             if hasattr(child, "set_speed"):
                 child.set_speed(float(self.cfg["speed"]))
             if self.cfg["colour_mode"] == "router" and hasattr(child, "set_colour"):

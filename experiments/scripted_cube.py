@@ -2,11 +2,12 @@
 from collections import deque
 from dataclasses import dataclass, field
 
+import cv2
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from cube_detector import CubeDetector, Geometry
+from cube_detector import CubeDetector, Geometry, colour_masks, rgb8
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,97 @@ class Motion:
         LIFT=6., VERIFY=1.5, RETRY=2., CARRY=10., RELEASE=2., RETREAT=9.))
 
 
+@dataclass(frozen=True)
+class WristAimConfig:
+    view_weights: tuple = (.7, .7)
+    radial_tangent_offset_m: tuple = (0., 0.)
+    agreement_m: float = .025
+    history_ticks: int = 8
+    max_delta_m: float = .04
+    cadence_ticks: int = 3
+    border_fraction: float = .045
+    min_area_ratio: float = .15
+    max_area_ratio: float = 2.3
+    min_fill: float = .30
+    max_separation_m: float = .11
+    hover_band_m: float = .035
+    descent_fraction: float = .40
+
+
+
+class WristAim:
+    """Project a plausible die-colour centroid through the measured moving camera."""
+    def __init__(self, geometry, options):
+        self.cfg = WristAimConfig(**options)
+        cal = geometry["wrist"]
+        self.position = np.array(cal["wrist_pos_m"])
+        self.rotation = Rotation.from_quat(cal["wrist_quat_xyzw"])
+        self.k = np.array(cal["wrist_K_fit"])
+        self.size = np.array(cal["size"])
+        self.die_width = geometry["die_width"]
+        self.plane_z = geometry["table_z"]
+        self.history = deque(maxlen=self.cfg.history_ticks)
+
+    def measurement(self, frame, pose, colour, front_xy):
+        cfg = self.cfg
+        image = rgb8(frame)
+        h, w = image.shape[:2]
+        scale = np.array([w, h]) / self.size
+        focal = self.k[:2] * scale
+        centre = self.k[2:] * scale
+        flange = Rotation.from_quat(pose[3:])
+        origin = pose[:3] + flange.apply(self.position)
+        camera = flange * self.rotation
+        local = camera.inv().apply(np.r_[front_xy, self.plane_z] - origin)
+        if local[2] <= self.die_width or origin[2] <= self.plane_z:
+            return None
+        expected_area = np.prod(focal * self.die_width / local[2])
+        hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+        mask = colour_masks(hsv)[colour]
+        bx, by = max(1, round(cfg.border_fraction*w)), max(1, round(cfg.border_fraction*h))
+        crop = mask[by:h-by, bx:w-bx]
+        _, _, boxes, centroids = cv2.connectedComponentsWithStats(crop)
+        for i in np.argsort(-boxes[1:, cv2.CC_STAT_AREA]) + 1:
+            x, y, width, height, area = boxes[i]
+            if area < cfg.min_area_ratio * expected_area:
+                break
+            if (area > cfg.max_area_ratio*expected_area or area < cfg.min_fill*width*height
+                    or x == 0 or y == 0 or x+width == crop.shape[1] or y+height == crop.shape[0]):
+                continue
+            uv = centroids[i] + [bx+.5, by+.5]
+            ray = camera.apply(np.r_[(uv-centre)/focal, 1.])
+            if ray[2] >= -1e-4:
+                continue
+            distance = (self.plane_z-origin[2]) / ray[2]
+            xy = origin[:2] + distance * ray[:2]
+            delta = xy-front_xy
+            radial = xy - origin[:2]
+            if np.linalg.norm(delta) <= cfg.max_separation_m and np.linalg.norm(radial) > 1e-6:
+                return xy, radial / np.linalg.norm(radial)
+        return None
+
+    def correction(self, frame, pose, colour, front_xy, tick):
+        observation = self.measurement(frame, pose, colour, front_xy)
+        if observation is None:
+            return None
+        xy, radial = observation
+        cfg = self.cfg
+        self.history.append((tick, xy))
+        # Wait for a second consistent viewpoint while the arm continues its
+        # normal approach. A contradictory blob reverts to the front estimate.
+        recent = [point for t, point in self.history if tick-t < cfg.history_ticks
+                  and np.linalg.norm(point-xy) <= cfg.agreement_m]
+        if len(recent) < 2:
+            return np.zeros(2)
+        tangent = np.array([-radial[1], radial[0]])
+        axes = np.column_stack([radial, tangent])
+        disparity = axes.T @ (np.median(recent, axis=0)-front_xy)
+        # Depth and lateral position have different uncertainty in a wrist view.
+        corrected = np.asarray(cfg.view_weights) * (disparity + cfg.radial_tangent_offset_m)
+        delta = axes @ corrected
+        return delta * min(1., cfg.max_delta_m / max(np.linalg.norm(delta), 1e-12))
+
+
 def shift_z(pose, dz):
     p = pose.copy()
     p[2] += dz
@@ -65,6 +157,7 @@ class ScriptedCube:
         self.stats = stats["colours"]
         # Earlier ctrl_v1 bundles use the original front-camera verification.
         self.wrist_gate = stats.get("lift_verification")
+        self.wrist_aim = WristAim(geometry, stats["wrist_aim"]) if "wrist_aim" in stats else None
         self.verify_window = deque(maxlen=self.m.verify_ticks)
         self.real_offset = np.asarray(geometry.get("real_offset_xy", stats["pairing"]["real_offset_xy"]))
         self.lever = np.asarray(geometry["die_in_flange"])
@@ -93,6 +186,11 @@ class ScriptedCube:
         self.elapsed = self.at_seat = 0.
         self.ref = self.seat = self.spot = self.last_det = None
         self.prev_xyz = None
+        self.front_seat_xy = None
+        self.aim_cooldown = 0
+        self.aim_tick = 0
+        if self.wrist_aim is not None:
+            self.wrist_aim.history.clear()
         self.tries = self.present = self.absent = self.leg = 0
         self.cycle_colour = self.colour_name
         self.event = ""
@@ -117,6 +215,8 @@ class ScriptedCube:
         d = self.stats[self.cycle_colour]
         fit = d["pairing"]
         self.spot = np.array(hit.xyz[:2])
+        if self.wrist_aim is not None:
+            self.wrist_aim.history.clear()
         base = Rotation.from_quat(d["grasp"]["mean_xyzw"])
         a = self.m.face_angle
         yaw = (hit.yaw - fit["demo_yaw_rad"] + a/2) % a - a/2
@@ -127,7 +227,28 @@ class ScriptedCube:
         # Only the flange-to-die lever rotates. The fitted camera translation stays in world axes.
         offset = np.asarray(fit["corrected_cube_to_mean_flange_xy"])
         xy = self.spot + self.real_offset + offset + (base.apply(self.lever)-orientation.apply(self.lever))[:2]
+        self.front_seat_xy = xy.copy()
         self.seat = np.r_[xy, d["grasp"]["xyz"]["median"][2], orientation.as_quat()]
+
+    def _refine(self, measured, frame, hover, phase):
+        if self.wrist_aim is None or frame is None:
+            return
+        cfg = self.wrist_aim.cfg
+        height = measured[2] - self.seat[2]
+        if (phase == "PREGRASP" and abs(height-hover) > cfg.hover_band_m
+                or phase == "DESCEND" and height < cfg.descent_fraction*hover):
+            return
+        if self.aim_cooldown:
+            self.aim_cooldown -= 1
+            return
+        self.aim_cooldown = cfg.cadence_ticks-1
+        # The existing front target already includes its learned camera translation
+        # and wrist orientation. Fuse both sources in the same die-centre frame.
+        front_cube = self.front_seat_xy + Rotation.from_quat(self.seat[3:]).apply(self.lever)[:2]
+        delta = self.wrist_aim.correction(frame, measured, self.cycle_colour, front_cube, self.aim_tick)
+        self.wrist_delta = delta if delta is not None else np.full(2, np.nan)
+        if delta is not None:
+            self.seat[:2] = self.front_seat_xy + delta
 
     def _near(self, measured, goal):
         angle = (Rotation.from_quat(goal[3:]) * Rotation.from_quat(measured[3:]).inv()).magnitude()
@@ -171,12 +292,13 @@ class ScriptedCube:
             return False, "VERIFY finger gap" if not blocked else "VERIFY conflicting front"
         return False, ""
 
-    def _tick(self, p, h, hit, wrist_colour=None):
+    def _tick(self, p, h, hit, wrist_colour=None, wrist_image=None):
         m = self.m
         phase = self.phase
         d = self.stats[self.cycle_colour]
         measured_speed = np.inf if self.prev_xyz is None else np.linalg.norm(p[:3]-self.prev_xyz)/m.dt
         self.prev_xyz = p[:3].copy()
+        self.aim_tick += 1
         self.elapsed += m.dt
         timeout = self.elapsed >= m.timeouts[phase] / self.speed
         hand = self.open
@@ -195,6 +317,7 @@ class ScriptedCube:
         elif phase == "PREGRASP":
             if hit is not None and hit.colour == self.cycle_colour and np.linalg.norm(hit.xyz[:2]-self.spot) > m.reaim:
                 self._aim(hit)
+            self._refine(p, wrist_image, d["hover_m"]["median"], phase)
             goal = shift_z(self.seat, d["hover_m"]["median"])
             if p[2] < goal[2]-m.arrival and np.linalg.norm(p[:2]-goal[:2]) > m.reaim:
                 goal[:2] = self.ref[:2]
@@ -202,6 +325,7 @@ class ScriptedCube:
             if self._near(p, shift_z(self.seat, d["hover_m"]["median"])):
                 self._go("DESCEND")
         elif phase == "DESCEND":
+            self._refine(p, wrist_image, d["hover_m"]["median"], phase)
             hand = self.pre
             self._track(p, self.seat, d["descent_m_s"]["median"])
             if np.linalg.norm(self.ref[:3]-self.seat[:3]) < 1e-6:
@@ -298,8 +422,14 @@ class ScriptedCube:
         wrist = None
         if phase == "VERIFY" and self.wrist_gate is not None:
             wrist, _ = self.det.held_colour(obs["wrist_view_images"][0].detach().cpu().numpy())
-        arm, hand = self._tick(p, h, detection, wrist)
+        image = None
+        self.wrist_delta = None
+        if self.wrist_aim is not None and phase in ("PREGRASP", "DESCEND") and "wrist_view_images" in obs:
+            image = obs["wrist_view_images"][0].detach().cpu().numpy()
+        arm, hand = self._tick(p, h, detection, wrist, image)
         if dbg_info is not None:
+            if self.wrist_delta is not None:
+                dbg_info["scripted_wrist_delta"] = self.wrist_delta.copy()
             dbg_info["scripted_phase"] = np.array(phase.encode("ascii"))  # HDF5 scalar byte string
         return {"actions_arm": torch.from_numpy(arm.copy())[None],
                 "actions_hand": torch.from_numpy(hand.copy())[None]}

@@ -844,3 +844,21 @@ def test_hybrid_finger_gap_gate_blocks_an_empty_grip_and_passes_a_held_cube(stat
     for dz in (.05, .06):
         propose_closed(s, offset(SEAT, [0., 0., dz]), blocked)
     assert s.policy.mode == meta.CARRY and s.policy.carry.colour == "blue"
+
+
+def test_colour_obs_child_injects_the_latched_colour_onehot():
+    import meta_policy as mp
+    seen = []
+
+    class Il:
+        def reset_policy(self):
+            pass
+
+        def predict_action(self, obs, dbg=None):
+            seen.append(obs["cube_colour"].tolist())
+            return {}
+    c = mp.ColourObsChild(Il(), colour="red")
+    c.predict_action({"qpos_arm": torch.zeros(1, 7)})
+    c.set_colour("yellow")
+    c.predict_action({"qpos_arm": torch.zeros(1, 7)})
+    assert seen == [[[1.0, 0.0, 0.0]], [[0.0, 0.0, 1.0]]]
