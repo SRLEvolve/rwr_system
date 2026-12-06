@@ -224,9 +224,11 @@ class ColourNet:
                 (np.ascontiguousarray(im[..., ::-1]) if self.fmt == "bgr" else im))
         probs = self.mod.predict(self.model, conv(front_rgb), conv(wrist_rgb) if self.use_wrist else None)
         p = np.array([float(probs[c]) for c in COLOURS])
-        if not np.all(np.isfinite(p)) or p.sum() <= 0:
+        none = float(probs.get("none", 0.))          # 4-class nets: "no cube" lowers every colour's confidence
+        total = p.sum() + none
+        if not np.all(np.isfinite(p)) or not np.isfinite(none) or total <= 0:
             return None
-        return p / p.sum()
+        return p / total
 
 
 def fuse_colour(det_colour, probs, cfg):

@@ -1031,3 +1031,12 @@ def test_without_colour_net_the_policy_has_none(station):
     s = station(mode="router", latch_ticks=1)
     s.tick(detection=hit("yellow"))
     assert s.policy.colour_net is None and "meta_colour_net" not in s.dbg and s.policy.latched == "yellow"
+
+
+def test_colour_net_none_class_lowers_confidence(tmp_path):
+    net = meta.ColourNet(make_colour_net(tmp_path), device="cpu")
+    net.mod.QUEUE.append((.2, .05, .05))
+    orig = net.mod.predict
+    net.mod.predict = lambda model, front, wrist=None: {**orig(model, front, wrist), "none": .7}
+    p = net(np.zeros((224, 224, 3), np.uint8))
+    assert p == pytest.approx([.2, .05, .05]) and meta.fuse_colour(None, p, {"min_conf": .85}) is None
