@@ -955,3 +955,79 @@ def test_directional_push_goes_toward_a_cube_inside_the_region(station):
 def test_directional_push_falls_back_home_when_the_target_leaves_the_region(station):
     s, far = _stall_then_push(station, hit("red"), [0.0, 0.5, 0.1, 0.6])   # region excludes the push target
     assert s.policy.mode == meta.RECOVER and np.allclose(s.policy.waypoints[0][:3], np.clip(s.policy.home[:3], s.policy.box_lo, s.policy.box_hi))
+
+
+FAKE_COLOUR_NET = '''
+import numpy as np
+INPUT_FORMAT = "bgr"
+QUEUE = []
+SEEN = []
+def load(path, device):
+    return {"path": path, "device": device}
+def predict(model, front, wrist=None):
+    SEEN.append((front.shape, front.dtype, None if wrist is None else wrist.shape, front[0, 0].tolist()))
+    p = QUEUE.pop(0) if QUEUE else (1/3, 1/3, 1/3)
+    return {"red": p[0], "blue": p[1], "yellow": p[2]}
+'''
+
+
+def make_colour_net(root, name="cnet"):
+    run = root / name
+    (run / "checkpoints").mkdir(parents=True, exist_ok=True)
+    (run / "colour_net.py").write_text(FAKE_COLOUR_NET)
+    (run / "checkpoints" / "colour_net.pth").touch()
+    return run
+
+
+@pytest.mark.parametrize("det,probs,cfg,vote", [
+    (None, None, {}, None),
+    ("red", None, {}, "red"),
+    (None, (.1, .85, .05), {}, "blue"),
+    (None, (.2, .7, .1), {}, None),                                   # net unsure, detector blind
+    ("red", (.05, .9, .05), {}, "red"),                               # prefer detector unless very sure
+    ("red", (.01, .98, .01), {}, "blue"),
+    ("red", (.05, .9, .05), {"prefer": "net"}, "blue"),
+    ("red", (.3, .4, .3), {"prefer": "net"}, "red"),                   # unsure net falls back to the detector
+])
+def test_fuse_colour(det, probs, cfg, vote):
+    assert meta.fuse_colour(det, None if probs is None else np.array(probs), cfg) == vote
+
+
+def test_colour_net_module_loads_and_gets_bgr_when_it_asks_for_it(tmp_path):
+    net = meta.ColourNet(make_colour_net(tmp_path), device="cpu", use_wrist=True)
+    net.mod.QUEUE.append((2., 1., 1.))
+    rgb = np.zeros((224, 224, 3), np.uint8)
+    rgb[0, 0] = (10, 20, 30)
+    p = net(rgb, rgb)
+    assert p == pytest.approx([.5, .25, .25])
+    shape, dtype, wrist_shape, px = net.mod.SEEN[-1]
+    assert shape == (224, 224, 3) and dtype == np.uint8 and wrist_shape == (224, 224, 3) and px == [30, 20, 10]
+
+
+def test_colour_net_latches_without_a_detection_and_only_with_an_open_hand(station, tmp_path):
+    make_colour_net(tmp_path)
+    s = station(mode="router", latch_ticks=2, relatch_ticks=2, colour_net={"run": "cnet", "min_conf": .8})
+    mod = s.policy.colour_net.mod
+    mod.QUEUE.extend([(.05, .9, .05), (.05, .9, .05)])
+    s.tick()
+    assert s.policy.latched is None and s.dbg["meta_colour_net"] == pytest.approx([.05, .9, .05])
+    s.tick()
+    assert s.policy.latched == "blue" and s.children["blue"].calls == 1
+    calls = len(mod.SEEN)
+    s.tick(hand=CLOSE)                                                # closed hand: the net is not even asked
+    assert len(mod.SEEN) == calls and np.isnan(s.dbg["meta_colour_net"]).all()
+
+
+def test_colour_net_unsure_does_not_override_the_detector(station, tmp_path):
+    make_colour_net(tmp_path)
+    s = station(mode="router", latch_ticks=2, colour_net={"run": "cnet"})
+    s.policy.colour_net.mod.QUEUE.extend([(.05, .9, .05)] * 2)
+    s.tick(detection=hit("red"))
+    s.tick(detection=hit("red"))
+    assert s.policy.latched == "red"
+
+
+def test_without_colour_net_the_policy_has_none(station):
+    s = station(mode="router", latch_ticks=1)
+    s.tick(detection=hit("yellow"))
+    assert s.policy.colour_net is None and "meta_colour_net" not in s.dbg and s.policy.latched == "yellow"

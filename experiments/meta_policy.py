@@ -112,7 +112,11 @@ DEFAULTS = {
     "nudge_min_hold": 15,
     "nudge_min_lift": 0.04,
     "lift_min_finger_gap": 0.08,    # Dec-4 holds: gap median 0.23, p05 0.12 rad; open hand ~0 (p90 0.018)
-    "drop_follow_max": 0.06,        # m cap on that shift        # the front detection must be at most this many ticks before the lift decision               # ticks after lift confirmation; then fall back to the latched / front colour
+    "drop_follow_max": 0.06,
+    # learned colour picker (D8c): {"run": "<HF run folder with colour_net.py + checkpoints/colour_net.pth>",
+    #   "min_conf": 0.85, "prefer": "detector" | "net", "override_conf": 0.97, "wrist": False}
+    # Votes (hand open, not carrying) go through the same latch_ticks / relatch_ticks logic as detector votes.
+    "colour_net": None,        # m cap on that shift        # the front detection must be at most this many ticks before the lift decision               # ticks after lift confirmation; then fall back to the latched / front colour
 }
 
 
@@ -187,6 +191,63 @@ def fetch_child(path, runs_root, repo, log=print):
         raise FileNotFoundError(f"meta: child {path} is not in HF {repo} either; copy '{run}' into {runs_root}")
 
 
+def fetch_run(run_dir, runs_root, repo, log=print):
+    """A whole small run folder (e.g. the colour net: code + weights) that is not on disk yet: fetch it from HF."""
+    run = Path(run_dir).relative_to(runs_root).parts[0]
+    log(f"meta: {run} not on disk, fetching it from HF {repo} ...")
+    try:
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo, allow_patterns=[f"{run}/*", f"{run}/checkpoints/*"], local_dir=str(runs_root))
+    except Exception as e:
+        raise FileNotFoundError(f"meta: {run} missing and the HF fetch failed ({e}); copy '{run}' into {runs_root}") from e
+
+
+class ColourNet:
+    """Adapter around a D8c colour_net.py module: load(path, device) -> model, predict(front, wrist) -> probs."""
+
+    def __init__(self, run_dir, device=None, use_wrist=False):
+        import importlib.util
+        run_dir = Path(run_dir)
+        spec = importlib.util.spec_from_file_location(f"colour_net_{run_dir.name}", run_dir / "colour_net.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.mod = mod
+        self.fmt = getattr(mod, "INPUT_FORMAT", "rgb").lower()       # what predict() expects: rgb or bgr uint8
+        if self.fmt not in ("rgb", "bgr"):
+            raise ValueError(f"meta: colour net INPUT_FORMAT must be rgb or bgr, not {self.fmt!r}")
+        device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.model = mod.load(str(run_dir / "checkpoints" / "colour_net.pth"), device)
+        self.use_wrist = use_wrist
+
+    def __call__(self, front_rgb, wrist_rgb=None):
+        conv = (lambda im: None if im is None else
+                (np.ascontiguousarray(im[..., ::-1]) if self.fmt == "bgr" else im))
+        probs = self.mod.predict(self.model, conv(front_rgb), conv(wrist_rgb) if self.use_wrist else None)
+        p = np.array([float(probs[c]) for c in COLOURS])
+        if not np.all(np.isfinite(p)) or p.sum() <= 0:
+            return None
+        return p / p.sum()
+
+
+def fuse_colour(det_colour, probs, cfg):
+    """One colour vote from the HSV detector colour and the colour-net probabilities (either may be None)."""
+    net = None
+    if probs is not None:
+        i = int(np.argmax(probs))
+        net = (COLOURS[i], float(probs[i]))
+    if net is None:
+        return det_colour
+    colour, conf = net
+    if cfg.get("prefer", "detector") == "net":
+        return colour if conf >= cfg.get("min_conf", 0.85) else det_colour
+    # prefer detector: the net fills in when the detector sees nothing, and overrides it only when very sure
+    if det_colour is None:
+        return colour if conf >= cfg.get("min_conf", 0.85) else None
+    if colour != det_colour and conf >= cfg.get("override_conf", 0.97):
+        return colour
+    return det_colour
+
+
 class MetaPolicy:
     def __init__(self, ckpt_path, load_child, log=print, arm_key="actions_arm", hand_key="actions_hand",
                  colour="red", fetch=None):
@@ -247,6 +308,15 @@ class MetaPolicy:
                 child.set_colour(name)
             self.children[name] = child
             log(f"meta: child {name} <- {source}")
+        self.colour_net, self.net_probs = None, None
+        if self.cfg["colour_net"]:
+            spec = self.cfg["colour_net"]
+            net_dir = runs_root / spec["run"]
+            if not (net_dir / "colour_net.py").exists() and fetch is not None:
+                fetch_run(net_dir, runs_root, self.meta.get("hf_repo", "RWR-EVOLVE/task2"), log)
+            self.colour_net = ColourNet(net_dir, use_wrist=bool(spec.get("wrist", False)))
+            log(f"meta: colour net <- {net_dir} (prefer {spec.get('prefer', 'detector')}, "
+                f"min_conf {spec.get('min_conf', 0.85)})")
         self.carry = None
         if self.cfg["hybrid"]:
             from scripted_carry import ScriptedCarry
@@ -360,7 +430,7 @@ class MetaPolicy:
             c.reset_policy()             # discard any chunks predicted with the previous embedding
         return c
 
-    def update_colour(self, det, closure):
+    def update_colour(self, vote, closure):
         """Latch the cube colour from consistent front detections while the hand is open."""
         if closure >= self.cfg["grip_close"]:
             self.measured_closed = True
@@ -369,18 +439,18 @@ class MetaPolicy:
             self.measured_closed = False
             self.released_since_latch = True
             self.just_released = True
-        if (det is None or closure > self.cfg["grip_open"]
+        if (vote is None or closure > self.cfg["grip_open"]
                 or (self.latched is not None and not self.released_since_latch)):
             self.candidate, self.candidate_n = None, 0
             return
-        if det.colour == self.candidate:
+        if vote == self.candidate:
             self.candidate_n += 1
         else:
-            self.candidate, self.candidate_n = det.colour, 1
+            self.candidate, self.candidate_n = vote, 1
         need = self.cfg["latch_ticks"] if self.latched is None else self.cfg["relatch_ticks"]
-        if self.candidate_n >= need and det.colour != self.latched:
+        if self.candidate_n >= need and vote != self.latched:
             prev = self.colour
-            self.latched = self.colour = det.colour
+            self.latched = self.colour = vote
             self.released_since_latch = False
             if prev != self.colour and self.cfg["colour_mode"] in ("router", "conditioned"):
                 self.gate_wait, self.gate_closed = 0, False
@@ -476,7 +546,16 @@ class MetaPolicy:
         meas_closure = self.closure(hand_meas)
         if self.gate_closed is None:
             self.gate_closed = meas_closure >= self.cfg["grip_close"]
-        self.update_colour(None if self.mode == CARRY else det, meas_closure)
+        self.net_probs = None
+        listening = self.mode != CARRY and meas_closure <= self.cfg["grip_open"]     # same window as the latch
+        if self.colour_net is not None and listening:
+            wrist = obs.get("wrist_view_images")
+            wrist = None if wrist is None else (np.transpose(wrist[0].detach().cpu().numpy(), (1, 2, 0)) * 255
+                                                ).round().clip(0, 255).astype(np.uint8)
+            self.net_probs = self.colour_net(front, wrist)
+        vote = None if self.mode == CARRY else fuse_colour(None if det is None else det.colour, self.net_probs,
+                                                            self.cfg["colour_net"] or {})
+        self.update_colour(vote, meas_closure)
         self.track_hold(flange, meas_closure)
         if self.just_released:
             self.just_released = False
@@ -545,6 +624,9 @@ class MetaPolicy:
                                                 else COLOURS.index(self.latched)], np.int32)
             dbg_info["meta_det"] = (np.r_[cube, det.n_pixels, COLOURS.index(det.colour)] if det is not None
                                     else np.full(5, np.nan)).astype(np.float32)
+            if self.colour_net is not None:
+                dbg_info["meta_colour_net"] = (np.asarray(self.net_probs, np.float32) if self.net_probs is not None
+                                               else np.full(3, np.nan, np.float32))
             dbg_info["meta_gate"] = np.array([bool(self.gate_closed), self.gate_wait], np.int32)
         return {self.arm_key: torch.from_numpy(np.asarray(arm, np.float64))[None],
                 self.hand_key: torch.from_numpy(np.asarray(hand, np.float64))[None]}
