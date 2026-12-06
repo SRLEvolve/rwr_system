@@ -99,6 +99,12 @@ DEFAULTS = {
     # hybrid_colours: run the scripted carry only for these cube colours (e.g. ["blue"]); for the others the learned
     # policy carries and drops itself. None = all colours (plain H1).
     "hybrid_colours": None,
+    # push_toward_cube: a stall push goes toward the cube the front camera sees (from where a held cube would sit)
+    # instead of toward home, only if that cube is >= 3 cm away and the push target stays inside push_region
+    # ([xlo, ylo, xhi, yhi] of flange positions where the demos grasped cubes); otherwise the normal push home.
+    "push_toward_cube": False,
+    "push_region": None,
+    "push_dist": 0.10,
     "drop_nudge": False,
     "nudge_rise": 0.05,
     "nudge_fraction": 0.5,
@@ -410,10 +416,30 @@ class MetaPolicy:
                 w[:3] = np.clip(w[:3], self.box_lo, self.box_hi)
         self.nudging = True
 
-    def start_recover(self, why, flange, look=False):
+    def push_target(self, flange, cube):
+        """Flange waypoint push_dist toward the detected cube, or None if the guard rejects it."""
+        region = self.cfg.get("push_region")
+        if not self.cfg.get("push_toward_cube") or cube is None or region is None:
+            return None
+        held = flange[:3] + Rotation.from_quat(flange[3:]).apply(self.geometry.die_in_flange)
+        d = np.asarray(cube[:2], float) - held[:2]
+        n = float(np.linalg.norm(d))
+        if n < 0.03:
+            return None
+        target = np.asarray(flange, float).copy()
+        target[:2] = flange[:2] + d / n * min(self.cfg["push_dist"], n)
+        xlo, ylo, xhi, yhi = region
+        if not (xlo <= target[0] <= xhi and ylo <= target[1] <= yhi):
+            return None                       # would leave the arena region: fake / held detection -> push home
+        return target
+
+    def start_recover(self, why, flange, look=False, cube=None):
         self.mode, self.mode_ticks = RECOVER, 0
         self.nudging = False
-        self.waypoints = [self.home.copy()]
+        toward = self.push_target(flange, cube) if why == "stall" else None
+        self.waypoints = [toward if toward is not None else self.home.copy()]
+        if toward is not None:
+            why += " -> toward cube"
         if look:
             for off in self.cfg["scan_offsets"]:
                 w = self.home.copy()
@@ -564,7 +590,7 @@ class MetaPolicy:
                 near = (np.linalg.norm(held_xyz[:2] - cube[:2]) < self.cfg["near_cube_xy"]
                         and abs(held_xyz[2] - cube[2]) < self.cfg["near_cube_dz"])
                 if stalled and not near:
-                    self.start_recover("stall", flange)
+                    self.start_recover("stall", flange, cube=cube)
         return arm, hand
 
     def drop_offset(self):

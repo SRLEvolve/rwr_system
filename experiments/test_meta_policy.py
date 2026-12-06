@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import h5py
 import numpy as np
+from scipy.spatial.transform import Rotation
 import pytest
 import torch
 
@@ -927,3 +928,30 @@ def test_hybrid_colours_only_scripts_the_listed_colours(station, colour, scripte
     if not scripted:                                   # the learned child keeps control and is not re-checked
         propose_closed(s, offset(SEAT, [0., 0., .08]))
         assert s.policy.mode == meta.POLICY and s.policy.carry_needs_release
+
+
+def _stall_then_push(station, det, region):
+    s = station(recover=True, push_toward_cube=True, push_region=region, stall_ticks=8, near_cube_xy=0.02, near_cube_dz=0.02,
+                unseen_ticks=1000, recover_timeout=4, recover_step=0.025)
+    far = offset(SEAT, [-0.10, 0.10, 0.12])          # hovering away from the cube, hand open
+    s.child.commands.extend([(far, OPEN)] * 40)
+    for _ in range(30):
+        s.tick(far, OPEN, detection=det)
+        if s.policy.mode == meta.RECOVER:
+            break
+    return s, far
+
+
+def test_directional_push_goes_toward_a_cube_inside_the_region(station):
+    s, far = _stall_then_push(station, hit("red"), [0.0, -1.0, 1.0, 1.0])
+    assert s.policy.mode == meta.RECOVER
+    w = s.policy.waypoints[0]
+    cube = np.array(CUBE[:2]) + np.asarray(s.policy.geometry.real_offset_xy)
+    held = far[:3] + Rotation.from_quat(far[3:]).apply(s.policy.geometry.die_in_flange)
+    d = (cube - held[:2]) / np.linalg.norm(cube - held[:2])
+    assert np.allclose(w[:2], far[:2] + 0.10 * d) and np.isclose(w[2], far[2]) and np.allclose(w[3:], far[3:])
+
+
+def test_directional_push_falls_back_home_when_the_target_leaves_the_region(station):
+    s, far = _stall_then_push(station, hit("red"), [0.0, 0.5, 0.1, 0.6])   # region excludes the push target
+    assert s.policy.mode == meta.RECOVER and np.allclose(s.policy.waypoints[0][:3], np.clip(s.policy.home[:3], s.policy.box_lo, s.policy.box_hi))
