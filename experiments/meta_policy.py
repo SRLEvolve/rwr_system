@@ -226,8 +226,9 @@ class ColourNet:
         p = np.array([float(probs[c]) for c in COLOURS])
         none = float(probs.get("none", 0.))          # 4-class nets: "no cube" lowers every colour's confidence
         total = p.sum() + none
-        if not np.all(np.isfinite(p)) or not np.isfinite(none) or total <= 0:
-            return None
+        if (not np.all(np.isfinite(p)) or not np.isfinite(none) or np.any(p < 0) or none < 0
+                or not np.isfinite(total) or total <= 0):
+            return None                              # malformed output: no net vote, the detector decides
         return p / total
 
 
@@ -314,7 +315,8 @@ class MetaPolicy:
         if self.cfg["colour_net"]:
             spec = self.cfg["colour_net"]
             net_dir = runs_root / spec["run"]
-            if not (net_dir / "colour_net.py").exists() and fetch is not None:
+            complete = (net_dir / "colour_net.py").exists() and (net_dir / "checkpoints" / "colour_net.pth").exists()
+            if not complete and fetch is not None:
                 fetch_run(net_dir, runs_root, self.meta.get("hf_repo", "RWR-EVOLVE/task2"), log)
             self.colour_net = ColourNet(net_dir, use_wrist=bool(spec.get("wrist", False)))
             log(f"meta: colour net <- {net_dir} (prefer {spec.get('prefer', 'detector')}, "
@@ -549,9 +551,10 @@ class MetaPolicy:
         if self.gate_closed is None:
             self.gate_closed = meas_closure >= self.cfg["grip_close"]
         self.net_probs = None
-        listening = self.mode != CARRY and meas_closure <= self.cfg["grip_open"]     # same window as the latch
+        listening = (self.mode != CARRY and meas_closure <= self.cfg["grip_open"]     # same window as the latch
+                     and (self.latched is None or self.released_since_latch))
         if self.colour_net is not None and listening:
-            wrist = obs.get("wrist_view_images")
+            wrist = obs.get("wrist_view_images") if self.colour_net.use_wrist else None
             wrist = None if wrist is None else (np.transpose(wrist[0].detach().cpu().numpy(), (1, 2, 0)) * 255
                                                 ).round().clip(0, 255).astype(np.uint8)
             self.net_probs = self.colour_net(front, wrist)

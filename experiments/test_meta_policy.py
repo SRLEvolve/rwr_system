@@ -1040,3 +1040,25 @@ def test_colour_net_none_class_lowers_confidence(tmp_path):
     net.mod.predict = lambda model, front, wrist=None: {**orig(model, front, wrist), "none": .7}
     p = net(np.zeros((224, 224, 3), np.uint8))
     assert p == pytest.approx([.2, .05, .05]) and meta.fuse_colour(None, p, {"min_conf": .85}) is None
+
+
+def test_colour_net_rejects_negative_probabilities(tmp_path):
+    net = meta.ColourNet(make_colour_net(tmp_path), device="cpu")
+    net.mod.QUEUE.append((-.01, 1.01, 0.))
+    p = net(np.zeros((224, 224, 3), np.uint8))
+    assert p is None and meta.fuse_colour("red", p, {"prefer": "net", "min_conf": .9}) == "red"
+
+
+def test_partial_colour_net_bundle_is_fetched(station, tmp_path, monkeypatch):
+    run = make_colour_net(tmp_path)
+    (run / "checkpoints" / "colour_net.pth").unlink()             # code present, weights missing
+    calls = []
+    def fake_fetch(net_dir, runs_root, repo, log):
+        calls.append(net_dir.name)
+        (net_dir / "checkpoints" / "colour_net.pth").touch()
+    monkeypatch.setattr(meta, "fetch_run", fake_fetch)
+    orig = meta.MetaPolicy.__init__
+    monkeypatch.setattr(meta.MetaPolicy, "__init__",
+                        lambda self, *a, **k: orig(self, *a, **{**k, "fetch": lambda *x, **y: None}))
+    s = station(mode="router", colour_net={"run": "cnet"})
+    assert calls == ["cnet"] and s.policy.colour_net is not None
