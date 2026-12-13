@@ -44,13 +44,18 @@ launch:
       default: "true"
       description: "Whether to launch the hand controller node (all other nodes will still launch, so this is useful for debugging without the robot etc.)"
 
+  - arg:
+      name: "hand_model"
+      default: "orcahand_v2"
+      description: "Model shown in RViz: orcahand_v2, or orcahand_v2_nomid (no middle finger). The controller always uses the orcahand_v2 config."
+
   # -------- Constants / derived values --------
   - let:
       name: "urdf_xacro_file"
-      value: "$(find-pkg-share viz)/models/orcahand_v2/orcahand_v2.urdf.xacro"
+      value: "$(find-pkg-share viz)/models/$(var hand_model)/$(var hand_model).urdf.xacro"
   - let:
       name: "hand_scheme_file"
-      value: "$(find-pkg-share viz)/models/orcahand_v2/scheme_orcahand_v2.yaml"
+      value: "$(find-pkg-share viz)/models/$(var hand_model)/scheme_$(var hand_model).yaml"
   - let:
       name: "rviz_config"
       value: "$(find-pkg-share viz)/config/rviz/orcahand_v2_$(var hand_chirality)_minimal.rviz"

@@ -4,6 +4,7 @@ import torch
 import numpy as np
 from torch.nn.functional import normalize
 import os
+import itertools
 import pytorch_kinematics as pk
 from .utils import retarget_utils
 from typing import Union
@@ -32,6 +33,13 @@ class Retargeter:
     """
     Please note that the computed joint angles of the rolling joints are only half of the two joints combined.
     hand_scheme either a string of the yaml path or a dictionary of the hand scheme
+    Optional hand_scheme keys, for hands that differ from the human hand (e.g. orcahand_v2_nomid):
+        frozen_joints: {joint: angle_deg} joints of the output (gc_tendons) that are not in the model. They are
+            not optimized and always returned at this angle.
+        finger_map: {robot_finger: [mano_finger, ...]} which human fingers drive each robot finger (fingertips
+            averaged). Default: each robot finger in finger_to_tip by the human finger of the same name.
+        frame_bases: {thumb, index, middle, ring, pinky: link} links that define the palm frame of the model.
+            Default: finger_to_base.
     mano_adjustments is a dictionary of the adjustments to the mano joints.
         keys: "thumb", "index", "middle", "ring", "pinky"
         value is a dictionary with the following keys:
@@ -102,6 +110,10 @@ class Retargeter:
             self.wrist_name = hand_scheme["wrist_name"]
             self.anchor_name = hand_scheme.get("anchor_name", None)
             self.forearm_and_wrist = hand_scheme.get("forearm_and_wrist", None) # used by loss_keyvector_forearm_and_wrist
+            self.frozen_joints = hand_scheme.get("frozen_joints", None) or {}
+            self.finger_map = hand_scheme.get("finger_map", None) or {f: [f] for f in FINGER_TO_TIP}
+            self.frame_bases = hand_scheme.get("frame_bases", None) or FINGER_TO_BASE
+            assert set(self.finger_map) == set(FINGER_TO_TIP), "finger_map must have one entry per finger_to_tip finger"
 
             if retargeter_cfg is None:
                 self._retargeter_cfg = {
@@ -121,8 +133,13 @@ class Retargeter:
             self.target_angles = None
 
 
-            self.gc_limits_lower = GC_LIMITS_LOWER
-            self.gc_limits_upper = GC_LIMITS_UPPER
+            # frozen joints: lower = upper = the frozen angle, so the clamp after each step holds them there
+            tendon_order = list(GC_TENDONS)
+            self.gc_limits_lower = list(GC_LIMITS_LOWER)
+            self.gc_limits_upper = list(GC_LIMITS_UPPER)
+            for name, angle in self.frozen_joints.items():
+                i = tendon_order.index(name)
+                self.gc_limits_lower[i] = self.gc_limits_upper[i] = float(angle)
             self.finger_to_tip = FINGER_TO_TIP
             self.finger_to_base = FINGER_TO_BASE
 
@@ -172,9 +189,13 @@ class Retargeter:
             self.tendon_names = []
             joint_names_check = []
             for i, (name, tendons) in enumerate(gc_tendons.items()):
+                self.tendon_names.append(name)
+                if name in self.frozen_joints:
+                    # not in the model: its column of joint_map stays zero
+                    assert name not in joint_parameter_names and not tendons, f"frozen joint {name} is in the model"
+                    continue
                 virtual_joint_weight = 0.5 if name.endswith("_virt") else 1.0
                 self.joint_map[joint_parameter_names.index(name), i] = virtual_joint_weight
-                self.tendon_names.append(name)
                 joint_names_check.append(name)
                 for tendon, weight in tendons.items():
                     self.joint_map[joint_parameter_names.index(tendon), i] = (
@@ -185,8 +206,7 @@ class Retargeter:
                 joint_parameter_names
             ), "Joint names mismatch, please double check hand_scheme"
 
-            self.gc_joints = torch.ones(self.n_tendons).to(self.device) * 15.0
-            self.gc_joints.requires_grad_()
+            self.gc_joints = self._initial_gc_joints()
 
             # Initialize optimizer based on the parameter
             if optimizer.lower() == "adam":
@@ -207,11 +227,11 @@ class Retargeter:
 
             self.model_center, self.model_rotation = (
                 retarget_utils.get_hand_center_and_rotation(
-                    thumb_base=transform_from_anchor(_chain_transforms, self.finger_to_base["thumb"], self.anchor_name).transform_points(self.root),
-                    index_base=transform_from_anchor(_chain_transforms, self.finger_to_base["index"], self.anchor_name).transform_points(self.root),
-                    middle_base=transform_from_anchor(_chain_transforms, self.finger_to_base["middle"], self.anchor_name).transform_points(self.root),
-                    ring_base=transform_from_anchor(_chain_transforms, self.finger_to_base["ring"], self.anchor_name).transform_points(self.root),
-                    pinky_base=transform_from_anchor(_chain_transforms, self.finger_to_base["pinky"], self.anchor_name).transform_points(self.root),
+                    thumb_base=transform_from_anchor(_chain_transforms, self.frame_bases["thumb"], self.anchor_name).transform_points(self.root),
+                    index_base=transform_from_anchor(_chain_transforms, self.frame_bases["index"], self.anchor_name).transform_points(self.root),
+                    middle_base=transform_from_anchor(_chain_transforms, self.frame_bases["middle"], self.anchor_name).transform_points(self.root),
+                    ring_base=transform_from_anchor(_chain_transforms, self.frame_bases["ring"], self.anchor_name).transform_points(self.root),
+                    pinky_base=transform_from_anchor(_chain_transforms, self.frame_bases["pinky"], self.anchor_name).transform_points(self.root),
                     wrist=transform_from_anchor(_chain_transforms, self.wrist_name, self.anchor_name).transform_points(self.root),
                 )
             )
@@ -239,10 +259,29 @@ class Retargeter:
             assert (
                 tip in self.chain.get_link_names()
             ), f"Tip frame {tip} not found in the chain"
-        for finger, base in self.finger_to_base.items():
+        for finger, base in itertools.chain(self.finger_to_base.items(), self.frame_bases.items()):
             assert (
                 base in self.chain.get_link_names()
             ), f"Base frame {base} not found in the chain"
+        mano_fingers = {"thumb", "index", "middle", "ring", "pinky"}
+        for finger, human_fingers in self.finger_map.items():
+            assert human_fingers and set(human_fingers) <= mano_fingers, f"finger_map[{finger}]: unknown MANO finger in {human_fingers}"
+
+    def _initial_gc_joints(self):
+        gc_joints = torch.clamp(
+            torch.ones(self.n_tendons, device=self.device) * 15.0,
+            torch.tensor(self.gc_limits_lower, device=self.device),
+            torch.tensor(self.gc_limits_upper, device=self.device),
+        )
+        return gc_joints.requires_grad_()
+
+    def _human_fingertips(self, mano_points: torch.Tensor) -> dict:
+        """Human fingertip target for each robot finger (the mean of the mapped MANO fingertips)"""
+        mano_joints_dict = retarget_utils.get_mano_joints_dict(mano_points)
+        return {
+            finger: torch.mean(torch.cat([mano_joints_dict[h][[-1], :] for h in human_fingers], dim=0), dim=0, keepdim=True)
+            for finger, human_fingers in self.finger_map.items()
+        }
 
     @property
     def mano_adjustments(self):
@@ -294,8 +333,7 @@ class Retargeter:
 
         start_time = time.time()
         if not warm:
-            self.gc_joints = torch.ones(self.n_joints).to(self.device) * 15.0
-            self.gc_joints.requires_grad_()
+            self.clean()
 
         assert joints.shape == (
             22,
@@ -455,8 +493,7 @@ class Retargeter:
         return self.target_angles, debug_dict
 
     def clean(self):
-        self.gc_joints = torch.ones(self.n_tendons, device=self.device) * 15.0
-        self.gc_joints.requires_grad_()
+        self.gc_joints = self._initial_gc_joints()
         self.opt = torch.optim.RMSprop([self.gc_joints], lr=self.lr)
 
     ########################
@@ -493,32 +530,13 @@ class Retargeter:
         """
         Loss function for the keyvectors from the fingertips to the palm
         """
-        mano_joints_dict = retarget_utils.get_mano_joints_dict(mano_points)
+        mano_fingertips = self._human_fingertips(mano_points)
 
-        mano_fingertips = {}
-        mano_pps = {}
-        for finger, finger_joints in mano_joints_dict.items():
-            if finger == "wrist" or finger == "forearm":
-                continue
-            mano_fingertips[finger] = finger_joints[[-1], :]
-            mano_pps[finger] = finger_joints[[0], :]
+        def get_keyvectors(fingertips: dict):
+            # fingertip positions in the palm frame, one per robot finger
+            return torch.stack([fingertips[finger] for finger in self.finger_to_tip], dim=0)
 
-        mano_palm = torch.mean(
-            torch.cat([mano_pps["thumb"], mano_pps["pinky"]], dim=0).to(self.device),
-            dim=0,
-            keepdim=True,
-        )
-
-        def get_keyvectors(fingertips: dict, palm: torch.Tensor):
-            return torch.stack([
-                fingertips["thumb"], # - palm, #palm2thumb
-                fingertips["index"], # - palm, #palm2index
-                fingertips["middle"], # - palm, #palm2middle
-                fingertips["ring"], # - palm, #palm2ring
-                fingertips["pinky"], # - palm, #palm2pinky
-            ], dim=0)
-        
-        keyvectors_mano = get_keyvectors(mano_fingertips, mano_palm)
+        keyvectors_mano = get_keyvectors(mano_fingertips)
 
         chain_transforms = self.chain.forward_kinematics(
             self.joint_map @ (robot_joints / (180 / np.pi)),
@@ -530,16 +548,7 @@ class Retargeter:
                 self.root
             )
 
-        palm = (
-            transform_from_anchor(chain_transforms, self.finger_to_base["thumb"], self.anchor_name).transform_points(
-                self.root
-            )
-            + transform_from_anchor(chain_transforms, self.finger_to_base["pinky"], self.anchor_name).transform_points(
-                self.root
-            )
-        ) / 2
-
-        keyvectors_faive = get_keyvectors(fingertips, palm)
+        keyvectors_faive = get_keyvectors(fingertips)
 
         return torch.sum((keyvectors_mano - keyvectors_faive) ** 2)
 
@@ -548,27 +557,12 @@ class Retargeter:
         """
         Loss function for the keyvectors from the fingertips to the palm
         """
-        mano_joints_dict = retarget_utils.get_mano_joints_dict(mano_points)
-
-        mano_fingertips = {}
-        for finger, finger_joints in mano_joints_dict.items():
-            if finger == "wrist" or finger == "forearm":
-                continue
-            mano_fingertips[finger] = finger_joints[[-1], :]
-
+        mano_fingertips = self._human_fingertips(mano_points)
 
         def get_keyvectors(fingertips: dict):
+            # every fingertip pair (thumb2index, thumb2middle, ..., ring2pinky for the 5-finger hand)
             return torch.stack([
-                fingertips['index'] - fingertips['thumb'], # thumb2index
-                fingertips['middle'] - fingertips['thumb'], # thumb2middle
-                fingertips['ring'] - fingertips['thumb'], # thumb2ring
-                fingertips['pinky'] - fingertips['thumb'], # thumb2pinky
-                fingertips['middle'] - fingertips['index'], # index2middle
-                fingertips['ring'] - fingertips['index'], # index2ring
-                fingertips['pinky'] - fingertips['index'], # index2pinky
-                fingertips['ring'] - fingertips['middle'], # middle2ring
-                fingertips['pinky'] - fingertips['middle'], # middle2pinky
-                fingertips['pinky'] - fingertips['ring'], # ring2pinky
+                fingertips[b] - fingertips[a] for a, b in itertools.combinations(self.finger_to_tip, 2)
             ], dim=0)
         
         keyvectors_mano = get_keyvectors(mano_fingertips)
@@ -640,9 +634,9 @@ class Retargeter:
         """
         Loss function for the pinch grasp
         """
-        mano_joints_dict = retarget_utils.get_mano_joints_dict(mano_points)
+        mano_fingertips = self._human_fingertips(mano_points)
 
-        mano_thumb2indextip = mano_joints_dict['index'][[-1],:] - mano_joints_dict['thumb'][[-1],:]
+        mano_thumb2indextip = mano_fingertips['index'] - mano_fingertips['thumb']
         d_mano_thumb2indextip = torch.norm(mano_thumb2indextip) # distance
 
         chain_transforms = self.chain.forward_kinematics(

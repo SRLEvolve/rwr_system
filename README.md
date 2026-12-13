@@ -101,7 +101,7 @@ data validation, see [the RWR 2026 collection guide](docs/rwr26_teleop.md).
 The hand follows the Rokoko glove through the retargeter, and the Franka arm follows the glove's wrist. The Franka arm controller is not part of this repository: it subscribes to `/right/arm/end_effector_pose_cmd` and publishes `/right/arm/end_effector_pose`.
 
 1. **Cameras.** Recording uses [`cube_sorting_task.yaml`](experiments/cfgs/cams/cube_sorting_task.yaml) by default. Check that each OAK-D MXID matches its physical view. For a different camera mapping, pass its full path as `oakd_config:=/path/to/cameras.yaml`. Pass `zed_config:=/path/to/zed.yaml` for a ZED camera. In `controllers_and_cameras.launch.py`, select the files using `OAKD_CAMERA_CFG_NAME` and `ZED_CAMERA_CFG_NAME`. Measure camera extrinsics with `experiments/calibrate_camera_pose.py`.
-2. **Retargeter.** Tune the mapping from your hand to the robot hand, see [src/retargeter/README.md](src/retargeter/README.md). The ORCA v2 settings are in `experiments/cfgs/retargeter/`.
+2. **Retargeter.** Tune the mapping from your hand to the robot hand, see [src/retargeter/README.md](src/retargeter/README.md). The ORCA v2 settings are in `experiments/cfgs/retargeter/`. For the hand without the middle finger, pass `hand_model:=orcahand_v2_nomid`, see [docs/orcahand_v2_nomid.md](docs/orcahand_v2_nomid.md).
 3. **Test the teleop** (no recording):
     ```bash
     ros2 launch experiments teleop_rokoko.launch.py

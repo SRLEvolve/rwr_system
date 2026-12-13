@@ -311,7 +311,7 @@ def parse_args():
         "--hand-name",
         default="orcahand_v2",
         help=(
-            "Hand name, e.g. 'orcahand_v2'. "
+            "Hand name: 'orcahand_v2' or 'orcahand_v2_nomid'. "
             "URDF, scheme, and cfg paths are resolved like in the launch files."
         ),
     )
@@ -366,7 +366,7 @@ def main():
     viz_dir = project_root / "src" / "viz"
     experiments_dir = project_root / "experiments"
 
-    if hand_name == "orcahand_v2":
+    if hand_name in ("orcahand_v2", "orcahand_v2_nomid"):
         import xacro
         urdf_string = xacro.process_file(
             str(viz_dir / "models" / hand_name / f"{hand_name}.urdf.xacro"),

@@ -1,7 +1,7 @@
 from launch import LaunchDescription
 from launch_ros.actions import Node
-from launch.actions import IncludeLaunchDescription
-from launch.substitutions import Command, PathJoinSubstitution
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution
 from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.substitutions import FindPackageShare
 import os
@@ -10,7 +10,8 @@ from ament_index_python.packages import get_package_share_directory
 
 def generate_launch_description():
 
-    hand_name = "orcahand_v2"
+    # retargeter model: hand_model:=orcahand_v2_nomid for the hand without the middle finger
+    hand_model = LaunchConfiguration("hand_model")
     hand_chirality = "right"  # the ORCA v2 hand is right-handed only
     ## use_saved_keypoint tells the helper to use some predefined mano keypoints so that no ingress is necessary
     ## if "" is used, the helper will subscribe to the ingress topic and the rokoko node will be spawned
@@ -19,17 +20,20 @@ def generate_launch_description():
     publish_retarget_result = True
     launch_hand_controller = True
 
-    xacro_path = os.path.join(get_package_share_directory("viz"),
-                              "models", hand_name, f"{hand_name}.urdf.xacro")
+    viz_models = os.path.join(get_package_share_directory("viz"), "models")
+    retargeter_cfgs = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter")
+    xacro_path = PathJoinSubstitution([viz_models, hand_model, [hand_model, ".urdf.xacro"]])
     robot_description = ParameterValue(
         Command(['xacro ', xacro_path, ' hand_chirality:=', hand_chirality]),
         value_type=str,
     )
-    hand_scheme_filepath = os.path.join(get_package_share_directory("viz"), "models", hand_name, f"scheme_{hand_name}.yaml")
-    mano_adjustments_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"mano_adjustment_{hand_name}.yaml")
-    retargeter_cfg_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"retargeter_cfgs_{hand_name}.yaml")
+    hand_scheme_filepath = PathJoinSubstitution([viz_models, hand_model, ["scheme_", hand_model, ".yaml"]])
+    mano_adjustments_filepath = PathJoinSubstitution([retargeter_cfgs, ["mano_adjustment_", hand_model, ".yaml"]])
+    retargeter_cfg_filepath = PathJoinSubstitution([retargeter_cfgs, ["retargeter_cfgs_", hand_model, ".yaml"]])
 
-    launch_description = []
+    launch_description = [DeclareLaunchArgument(
+        "hand_model", default_value="orcahand_v2", choices=["orcahand_v2", "orcahand_v2_nomid"],
+        description="Retargeter model: orcahand_v2, or orcahand_v2_nomid (no middle finger)")]
 
     ## Define nodes
     # INGRESS NODE
@@ -59,6 +63,7 @@ def generate_launch_description():
         'hand_chirality': hand_chirality,
         'calibrate': 'false',
         'launch_hand_controller': "true" if launch_hand_controller else "false",
+        'hand_model': hand_model,
         }.items()
     )
     launch_description.append(hand_launch)

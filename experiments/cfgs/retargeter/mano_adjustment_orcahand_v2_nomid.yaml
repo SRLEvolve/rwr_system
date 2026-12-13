@@ -1,0 +1,29 @@
+# MANO -> URDF alignment adjustments for orcahand_v2_nomid (right hand). Same as orcahand_v2, except that the
+# human pinky is rotated +35 deg (+0.61 rad about the palm normal) like the robot pinky.
+# The middle entry still applies: the human middle finger drives the robot ring (finger_map in the scheme).
+# Started from the orcahand_v1b values. Tune them for your hand with retargeter_config_helper.launch.py,
+# or fit them to collected data with src/retargeter/retargeter_calibration.py.
+all:
+  translation : [0.0, 0.0, -0.01]
+  rotation : [0.2, 0.0, -0.1]
+  scale : [1.0, 0.7, 1.0]
+thumb:
+  translation : [0.0, 0.0, 0.0]
+  rotation : [0.0, 0.0, 0.0]
+  scale : [1.0, 1.0, 1.0]
+index:
+  translation : [0.0, 0.0, 0.0]
+  rotation : [0.0, 0.0, -0.3]
+  scale : [1.0, 1.0, 1.0]
+middle:
+  translation : [0.0, 0.0, 0.0]
+  rotation : [0.0, 0.0, -0.3]
+  scale : [1.0, 1.0, 1.0]
+ring:
+  translation : [0.0, 0.0, 0.0]
+  rotation : [0.0, 0.0, -0.3]
+  scale : [1.0, 1.0, 1.0]
+pinky:
+  translation : [0.0, 0.0, 0.0]
+  rotation : [0.0, 0.0, 0.31]   # -0.3 as on orcahand_v2, +0.61 for the 35 deg rotated pinky
+  scale : [1.0, 1.0, 1.0]

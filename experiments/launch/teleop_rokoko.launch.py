@@ -11,13 +11,14 @@ from ament_index_python.packages import get_package_share_directory
 #
 # ros2 launch experiments teleop_rokoko.launch.py
 # ros2 launch experiments teleop_rokoko.launch.py enable_hand_controller:=false  # hand controller runs elsewhere
+# ros2 launch experiments teleop_rokoko.launch.py hand_model:=orcahand_v2_nomid  # hand without the middle finger
 
 
-def _orcahand_v2_robot_description(hand_chirality):
-    """Render the orcahand_v2 URDF in-memory from the xacro."""
+def _orcahand_v2_robot_description(hand_chirality, hand_model="orcahand_v2"):
+    """Render the URDF of hand_model (orcahand_v2 or orcahand_v2_nomid) in-memory from the xacro."""
     xacro_path = os.path.join(
         get_package_share_directory("viz"),
-        "models", "orcahand_v2", "orcahand_v2.urdf.xacro",
+        "models", hand_model, f"{hand_model}.urdf.xacro",
     )
     return ParameterValue(
         Command(['xacro ', xacro_path, ' hand_chirality:=', hand_chirality]),
@@ -25,16 +26,17 @@ def _orcahand_v2_robot_description(hand_chirality):
     )
 
 
-def spawn_hand_nodes(hand_chirality, enable_hand_controller=True):
+def spawn_hand_nodes(hand_chirality, enable_hand_controller=True, hand_model="orcahand_v2"):
     """
     Spawn the ORCA v2 hand controller and the retargeter for one side.
     arg: enable_hand_controller: skip the hand controller when it is already running
         (e.g. started by controllers_and_cameras.launch.py).
     """
-    hand_name = "orcahand_v2"
-    hand_scheme_filepath = os.path.join(get_package_share_directory("viz"), "models", hand_name, f"scheme_{hand_name}.yaml")
-    mano_adjustments_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"mano_adjustment_{hand_name}.yaml")
-    retargeter_cfg_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"retargeter_cfgs_{hand_name}.yaml")
+    hand_name = "orcahand_v2"  # hardware config of the hand controller (same motors for every hand_model)
+    # retargeter model and configs
+    hand_scheme_filepath = os.path.join(get_package_share_directory("viz"), "models", hand_model, f"scheme_{hand_model}.yaml")
+    mano_adjustments_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"mano_adjustment_{hand_model}.yaml")
+    retargeter_cfg_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"retargeter_cfgs_{hand_model}.yaml")
 
     # HAND CONTROLLER NODE
     hand_controller_node = Node(
@@ -65,7 +67,7 @@ def spawn_hand_nodes(hand_chirality, enable_hand_controller=True):
             "retarget/mano_adjustments": mano_adjustments_filepath,
             "retarget/retargeter_cfg": retargeter_cfg_filepath,
             "enable_at_start": False,
-            "robot_description": _orcahand_v2_robot_description(hand_chirality),
+            "robot_description": _orcahand_v2_robot_description(hand_chirality, hand_model),
         }],
     )
     return ([hand_controller_node] if enable_hand_controller else []) + [retargeter_node]
@@ -80,6 +82,7 @@ def launch_setup(context, *args, **kwargs):
 
     enable_hand_controller = LaunchConfiguration("enable_hand_controller").perform(context).lower() == "true"
     enable_keyboard_runner = LaunchConfiguration("enable_keyboard_runner").perform(context).lower() == "true"
+    hand_model = LaunchConfiguration("hand_model").perform(context)
 
     rokoko_ingress = Node(
                 package="ingress",
@@ -128,14 +131,18 @@ def launch_setup(context, *args, **kwargs):
     return (
         [rokoko_ingress]
         + ([keyboard_ctrl] if enable_keyboard_runner and TELEOP_ARM else [])
-        + (spawn_hand_nodes("right", enable_hand_controller) if RIGHT_SIDE else [])
-        + (spawn_hand_nodes("left", enable_hand_controller) if LEFT_SIDE else [])
+        + (spawn_hand_nodes("right", enable_hand_controller, hand_model) if RIGHT_SIDE else [])
+        + (spawn_hand_nodes("left", enable_hand_controller, hand_model) if LEFT_SIDE else [])
         + ([arm_teleop_node] if TELEOP_ARM else [])
     )
 
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument(
+            "hand_model", default_value="orcahand_v2", choices=["orcahand_v2", "orcahand_v2_nomid"],
+            description="Retargeter model: orcahand_v2, or orcahand_v2_nomid (no middle finger, ring moved in, pinky rotated 35 deg). The hand controller always uses the orcahand_v2 config.",
+        ),
         DeclareLaunchArgument(
             "teleop_arm", default_value="true",
             description="false for hand-only teleop; use /right/retargeter/set_enabled to start/stop it.",

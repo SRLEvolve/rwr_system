@@ -13,11 +13,11 @@ from ament_index_python.packages import get_package_share_directory
 # Override oakd_config, logger_config, or dataset_name for other setups.
 
 
-def _orcahand_v2_robot_description(hand_chirality):
-    """Render the orcahand_v2 URDF in-memory from the xacro."""
+def _orcahand_v2_robot_description(hand_chirality, hand_model="orcahand_v2"):
+    """Render the URDF of hand_model (orcahand_v2 or orcahand_v2_nomid) in-memory from the xacro."""
     xacro_path = os.path.join(
         get_package_share_directory("viz"),
-        "models", "orcahand_v2", "orcahand_v2.urdf.xacro",
+        "models", hand_model, f"{hand_model}.urdf.xacro",
     )
     return ParameterValue(
         Command(['xacro ', xacro_path, ' hand_chirality:=', hand_chirality]),
@@ -25,12 +25,13 @@ def _orcahand_v2_robot_description(hand_chirality):
     )
 
 
-def spawn_hand_nodes(hand_chirality):
+def spawn_hand_nodes(hand_chirality, hand_model="orcahand_v2"):
     """Spawn the ORCA v2 hand controller and the retargeter for one side."""
-    hand_name = "orcahand_v2"
-    hand_scheme_filepath = os.path.join(get_package_share_directory("viz"), "models", hand_name, f"scheme_{hand_name}.yaml")
-    mano_adjustments_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"mano_adjustment_{hand_name}.yaml")
-    retargeter_cfg_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"retargeter_cfgs_{hand_name}.yaml")
+    hand_name = "orcahand_v2"  # hardware config of the hand controller (same motors for every hand_model)
+    # retargeter model and configs
+    hand_scheme_filepath = os.path.join(get_package_share_directory("viz"), "models", hand_model, f"scheme_{hand_model}.yaml")
+    mano_adjustments_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"mano_adjustment_{hand_model}.yaml")
+    retargeter_cfg_filepath = os.path.join(get_package_share_directory("experiments"), "cfgs", "retargeter", f"retargeter_cfgs_{hand_model}.yaml")
 
     # HAND CONTROLLER NODE
     hand_controller_node = Node(
@@ -61,7 +62,7 @@ def spawn_hand_nodes(hand_chirality):
             "retarget/mano_adjustments": mano_adjustments_filepath,
             "retarget/retargeter_cfg": retargeter_cfg_filepath,
             "enable_at_start": False,
-            "robot_description": _orcahand_v2_robot_description(hand_chirality),
+            "robot_description": _orcahand_v2_robot_description(hand_chirality, hand_model),
         }],
     )
     return [hand_controller_node, retargeter_node]
@@ -168,7 +169,7 @@ def launch_setup(context, *args, **kwargs):
             output='screen'
         )
 
-    hand_nodes = spawn_hand_nodes("right") if RIGHT_SIDE else []
+    hand_nodes = spawn_hand_nodes("right", LaunchConfiguration("hand_model").perform(context)) if RIGHT_SIDE else []
     if not enable_hand_controller:
         hand_nodes = hand_nodes[1:]
     upload_workers = []
@@ -212,6 +213,8 @@ def generate_launch_description():
         # world z, wrist rotation change about world x and y (roll, pitch) inverted (measured 2026-11-18).
         "coil_yaw_deg": "180.0",
         "rotation_flip_axes": "roll,pitch",
+        # retargeter model: orcahand_v2, or orcahand_v2_nomid (no middle finger). The hand controller always uses orcahand_v2.
+        "hand_model": "orcahand_v2",
     }
     return LaunchDescription([
         *[DeclareLaunchArgument(name, default_value=value) for name, value in defaults.items()],

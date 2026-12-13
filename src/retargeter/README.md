@@ -12,7 +12,17 @@ The retargeter maps the human hand keypoints from the Rokoko glove to the joint 
 | `experiments/cfgs/retargeter/retargeter_cfgs_orcahand_v2.yaml` | Learning rate and loss weights, e.g. how strongly each joint is pulled towards a default angle |
 | `experiments/cfgs/retargeter/mano_adjustment_orcahand_v2.yaml` | Translation, rotation and scale applied to the human keypoints (all of them, then per finger) before retargeting, to compensate for the different hand shapes |
 
-## Tune the retargeter
+## Hand without the middle finger (`orcahand_v2_nomid`)
+
+How to turn it on: [docs/orcahand_v2_nomid.md](../../docs/orcahand_v2_nomid.md).
+
+`orcahand_v2_nomid` is the ORCA v2 with the middle finger removed, the ring finger moved 12.65 mm towards the index and the pinky rotated 35° about the palm normal (evolve design `20261210-orca_replica-seed-d774`). Select it with `hand_model:=orcahand_v2_nomid` on `teleop_rokoko`, `record_demonstration`, `retargeter_config_helper`, `retargeting_test` and `orcahand_v2_controller_launch.yaml`.
+
+- The output still has all 17 joints in the usual order, so the hand controller (always the `orcahand_v2` config), the recordings and the policies are unchanged. The middle joints are `frozen_joints` in the scheme: never optimized, always sent at 0°.
+- `finger_map` in the scheme sets which human fingers drive each robot finger. The robot ring follows the mean of the human middle and ring fingertips.
+- `frame_bases` builds the palm frame from fixed markers at the original middle and ring bases (`middle_ref`, `ring_ref` in the URDF), so the frame and the `all` adjustment are the same as on `orcahand_v2`.
+- `mano_adjustment_orcahand_v2_nomid.yaml` rotates the human pinky by +0.61 rad (35°) like the robot's.
+
 
 Start the glove, the hand and the config helper:
 ```bash
